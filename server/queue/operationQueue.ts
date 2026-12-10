@@ -53,15 +53,16 @@ function isContainedInDir(baseDir: string, targetPath: string): boolean {
 }
 
 function removeStagedFileSafely(stagedRoot: string, filePath: string): void {
-  if (!filePath || !isContainedInDir(stagedRoot, filePath)) return;
+  const resolvedRoot = path.resolve(stagedRoot);
+  if (!filePath || !isContainedInDir(resolvedRoot, filePath)) return;
   try {
     fs.rmSync(filePath, { force: true });
-    const parent = path.dirname(filePath);
-    if (parent !== path.resolve(stagedRoot) && isContainedInDir(stagedRoot, parent)) {
-      const remaining = fs.readdirSync(parent);
-      if (remaining.length === 0) {
-        fs.rmdirSync(parent);
-      }
+    let currentDir = path.dirname(filePath);
+    while (currentDir !== resolvedRoot && isContainedInDir(resolvedRoot, currentDir)) {
+      const remaining = fs.readdirSync(currentDir);
+      if (remaining.length > 0) break;
+      fs.rmdirSync(currentDir);
+      currentDir = path.dirname(currentDir);
     }
   } catch {
     // ignore cleanup errors
@@ -545,13 +546,14 @@ export class OperationQueue extends EventEmitter {
         }
         case 'app_uninstall': {
           if (!isValidPackageName(target)) {
-            return { target, success: false, message: 'Nome de pacote inválido.' };
+            return { target, success: false, resultStatus: 'confirmed_failure', message: 'Nome de pacote inválido.' };
           }
           const essential = isEssentialPackage(target);
           if (settings.protectEssentialPackages && essential.essential && !params.forceEssential) {
             return {
               target,
               success: false,
+              resultStatus: 'confirmed_failure',
               message: `Bloqueado por proteção de componente crítico: ${essential.reason}`,
             };
           }

@@ -194,6 +194,35 @@ test('AdbRunner.deleteAndroidPath/rename/copy/push são fail-closed em erro, tim
   const mvCollision = await collisionRunner.renameAndroid('SER123', '/sdcard/Download/origem.txt', '/sdcard/Download/existente.txt');
   assert.equal(mvCollision.exitCode, 1);
   assert.match(mvCollision.stderr, /já existe/i);
+
+  // 6. copyAndroid blocks overwriting a symlink even when overwrite: true
+  const copySymlinkRunner = new MockAdbRunner();
+  copySymlinkRunner.shellResponder = (_s, args) => {
+    const cmd = args[2] || '';
+    const isDest = cmd.includes('link_dest.txt');
+    return {
+      exitCode: 0,
+      stdout: [
+        'PARENT_EXISTS=1',
+        'EXISTS=1',
+        `IS_SYMLINK=${isDest ? '1' : '0'}`,
+        'REAL_PARENT=/storage/emulated/0/Download',
+        'REAL_TARGET=/storage/emulated/0/Download/origem.txt',
+        `LINK_RAW=${isDest ? '/storage/emulated/0/Download/origem.txt' : ''}`,
+        'PROBE_OK=1',
+      ].join('\n'),
+      stderr: '',
+    };
+  };
+  const cpSym = await copySymlinkRunner.copyAndroid(
+    'SER123',
+    '/sdcard/Download/origem.txt',
+    '/sdcard/Download/link_dest.txt',
+    { overwrite: true },
+  );
+  assert.equal(cpSym.exitCode, 1);
+  assert.equal('ok' in cpSym, false);
+  assert.match(cpSym.stderr, /link simbólico/i);
 });
 
 test('AdbRunner.scanCleanableItems preserva allPaths acima de 30 itens e reporta truncated corretamente', async () => {

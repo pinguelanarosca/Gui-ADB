@@ -1369,14 +1369,14 @@ export function createApiApp(opts: CreateApiAppOptions): Express {
       });
       return;
     }
-      const sha256 = adb.computeFileSha256(destFile);
-      adb.writeBackupManifest(store.getSettings().defaultExportDir, fileName, {
-        deviceSerial: serial,
-        sha256,
-        notes: `includeApk=${Boolean(body.includeApk)} sharedStorage=${Boolean(body.sharedStorage)}`,
-      });
-      res.json({ ok: true, filePath: destFile, sizeBytes, sha256, output });
+    const sha256 = adb.computeFileSha256(destFile);
+    adb.writeBackupManifest(store.getSettings().defaultExportDir, fileName, {
+      deviceSerial: serial,
+      sha256,
+      notes: `includeApk=${Boolean(body.includeApk)} sharedStorage=${Boolean(body.sharedStorage)}`,
     });
+    res.json({ ok: true, filePath: destFile, sizeBytes, sha256, output });
+  });
 
   app.post('/api/devices/:serial/backup/restore-ab', upload.single('backup'), async (req, res) => {
     const { serial } = req.params;

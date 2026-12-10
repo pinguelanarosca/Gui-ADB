@@ -1010,11 +1010,10 @@ export class AdbRunner {
     }
     if (destProbe.isSymlink) {
       return {
-        ok: false,
         exitCode: 1,
         stdout: '',
         stderr: 'Operação bloqueada: não é permitido copiar sobrescrevendo um link simbólico.',
-      } as ExecResult;
+      };
     }
 
     const srcQ = quotePosixShellArg(srcProbe.safePath);

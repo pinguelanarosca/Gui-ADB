@@ -385,6 +385,7 @@ test('API HTTP: /api/health, bloqueio Host/CSRF/CORS, validação estrita, uploa
   });
   assert.equal(reinstallRes.status, 200);
   await opQueue.waitUntilIdle();
+  assert.equal(fs.readdirSync(path.join(dataDir, 'staged-apks')).length, 0);
 
   // 15. Settings snapshot content endpoint + traversal guard + sidecar manifest cleanup on delete
   const snapRes = await fetch(`${baseUrl}/api/devices/DEV123/backup/settings-export`, { method: 'POST' });
