@@ -12,11 +12,13 @@ import {
   DeviceCapabilities,
   DeviceOverview,
   DiagnosticReport,
+  ExportedApkEntry,
   InstalledApp,
   OperationJob,
   OperationType,
   RunningProcess,
   RunningServiceInfo,
+  ScrcpyCapabilities,
   ScrcpySession,
   StorageAnalysisResult,
   StorageVolumeInfo,
@@ -95,6 +97,27 @@ export const api = {
       },
     ),
 
+  openAppSettings: (serial: string, packageName: string, userId = 0) =>
+    requestJson<{ ok: boolean; output: string }>(
+      `/api/devices/${encodeURIComponent(serial)}/apps/${encodeURIComponent(packageName)}/open-settings`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ userId }),
+      },
+    ),
+
+  listExportedApks: () =>
+    requestJson<{ exported: ExportedApkEntry[] }>('/api/apps/exported'),
+
+  reinstallExportedApks: (serial: string, packages: string[], userId = 0, downgrade = false) =>
+    requestJson<{ job: OperationJob }>(
+      `/api/devices/${encodeURIComponent(serial)}/apps/reinstall-exported`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ packages, userId, downgrade }),
+      },
+    ),
+
   installApk: async (serial: string, file: File, userId = 0, downgrade = false) => {
     const form = new FormData();
     form.append('apk', file);
@@ -107,6 +130,22 @@ export const api = {
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || data.output || `Erro HTTP ${res.status}`);
     return data as { ok: boolean; output: string };
+  },
+
+  installApksIndependent: async (serial: string, files: File[], userId = 0, downgrade = false) => {
+    const form = new FormData();
+    for (const file of files) {
+      form.append('apks', file);
+    }
+    form.append('userId', String(userId));
+    form.append('downgrade', String(downgrade));
+    const res = await fetch(`/api/devices/${encodeURIComponent(serial)}/apps/install-independent`, {
+      method: 'POST',
+      body: form,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || data.output || `Erro HTTP ${res.status}`);
+    return data as { job: OperationJob };
   },
 
   installApksMultiple: async (serial: string, files: File[], userId = 0, downgrade = false) => {
@@ -122,7 +161,7 @@ export const api = {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || data.output || `Erro HTTP ${res.status}`);
-    return data as { ok: boolean; output: string };
+    return data as { ok: boolean; baseApk?: string; splitCount?: number; output: string };
   },
 
   listUsers: (serial: string) =>
@@ -181,54 +220,73 @@ export const api = {
       },
     ),
 
-  scanCleaner: (serial: string) =>
-    requestJson<{ categories: CleanableCategory[] }>(`/api/devices/${encodeURIComponent(serial)}/cleaner/scan`),
+  scanCleaner: (serial: string, userId = 0) =>
+    requestJson<{ categories: CleanableCategory[] }>(
+      `/api/devices/${encodeURIComponent(serial)}/cleaner/scan?userId=${userId}`,
+    ),
 
-  analyzeStorage: (serial: string, dirPath = '/sdcard', minLargeMb = 25) =>
+  analyzeStorage: (serial: string, dirPath = '/sdcard', minLargeMb = 25, userId = 0, minAgeDays = 90) =>
     requestJson<{ analysis: StorageAnalysisResult }>(
-      `/api/devices/${encodeURIComponent(serial)}/storage/analyze?path=${encodeURIComponent(dirPath)}&minLargeMb=${minLargeMb}`,
+      `/api/devices/${encodeURIComponent(serial)}/storage/analyze?path=${encodeURIComponent(dirPath)}&minLargeMb=${minLargeMb}&userId=${userId}&minAgeDays=${minAgeDays}`,
     ),
 
   getStorageVolumes: (serial: string) =>
     requestJson<{ volumes: StorageVolumeInfo[] }>(`/api/devices/${encodeURIComponent(serial)}/files/volumes`),
 
-  listFiles: (serial: string, dirPath = '/sdcard') =>
+  listFiles: (serial: string, dirPath = '/sdcard', userId = 0) =>
     requestJson<{ path: string; entries: AndroidFileEntry[] }>(
-      `/api/devices/${encodeURIComponent(serial)}/files?path=${encodeURIComponent(dirPath)}`,
+      `/api/devices/${encodeURIComponent(serial)}/files?path=${encodeURIComponent(dirPath)}&userId=${userId}`,
     ),
 
-  mkdirAndroid: (serial: string, dirPath: string) =>
+  existsAndroidPath: (serial: string, remotePath: string, userId = 0) =>
+    requestJson<{ path: string; exists: boolean }>(
+      `/api/devices/${encodeURIComponent(serial)}/files/exists?path=${encodeURIComponent(remotePath)}&userId=${userId}`,
+    ),
+
+  mkdirAndroid: (serial: string, dirPath: string, userId = 0) =>
     requestJson<{ ok: boolean; output: string }>(`/api/devices/${encodeURIComponent(serial)}/files/mkdir`, {
       method: 'POST',
-      body: JSON.stringify({ dirPath }),
+      body: JSON.stringify({ dirPath, userId }),
     }),
 
-  renameAndroid: (serial: string, oldPath: string, newPath: string) =>
+  renameAndroid: (
+    serial: string,
+    oldPath: string,
+    newPath: string,
+    opts?: { overwrite?: boolean; userId?: number },
+  ) =>
     requestJson<{ ok: boolean; output: string }>(`/api/devices/${encodeURIComponent(serial)}/files/rename`, {
       method: 'POST',
-      body: JSON.stringify({ oldPath, newPath }),
+      body: JSON.stringify({ oldPath, newPath, overwrite: opts?.overwrite, userId: opts?.userId ?? 0 }),
     }),
 
-  copyAndroid: (serial: string, srcPath: string, destPath: string) =>
+  copyAndroid: (
+    serial: string,
+    srcPath: string,
+    destPath: string,
+    opts?: { overwrite?: boolean; userId?: number },
+  ) =>
     requestJson<{ ok: boolean; output: string }>(`/api/devices/${encodeURIComponent(serial)}/files/copy`, {
       method: 'POST',
-      body: JSON.stringify({ srcPath, destPath }),
+      body: JSON.stringify({ srcPath, destPath, overwrite: opts?.overwrite, userId: opts?.userId ?? 0 }),
     }),
 
-  getFileChecksum: (serial: string, remotePath: string) =>
+  getFileChecksum: (serial: string, remotePath: string, userId = 0) =>
     requestJson<{ path: string; md5: string | null; sha256: string | null }>(
-      `/api/devices/${encodeURIComponent(serial)}/files/checksum?path=${encodeURIComponent(remotePath)}`,
+      `/api/devices/${encodeURIComponent(serial)}/files/checksum?path=${encodeURIComponent(remotePath)}&userId=${userId}`,
     ),
 
-  previewTextFile: (serial: string, remotePath: string) =>
+  previewTextFile: (serial: string, remotePath: string, userId = 0) =>
     requestJson<{ path: string; content: string; truncated: boolean }>(
-      `/api/devices/${encodeURIComponent(serial)}/files/preview?path=${encodeURIComponent(remotePath)}`,
+      `/api/devices/${encodeURIComponent(serial)}/files/preview?path=${encodeURIComponent(remotePath)}&userId=${userId}`,
     ),
 
-  uploadFileToAndroid: async (serial: string, file: File, destDir: string) => {
+  uploadFileToAndroid: async (serial: string, file: File, destDir: string, overwrite = false, userId = 0) => {
     const form = new FormData();
     form.append('file', file);
     form.append('destDir', destDir);
+    form.append('overwrite', String(overwrite));
+    form.append('userId', String(userId));
     const res = await fetch(`/api/devices/${encodeURIComponent(serial)}/files/upload`, {
       method: 'POST',
       body: form,
@@ -238,8 +296,8 @@ export const api = {
     return data as { ok: boolean; target: string; output: string };
   },
 
-  getDownloadFileUrl: (serial: string, remotePath: string) =>
-    `/api/devices/${encodeURIComponent(serial)}/files/download?path=${encodeURIComponent(remotePath)}`,
+  getDownloadFileUrl: (serial: string, remotePath: string, userId = 0) =>
+    `/api/devices/${encodeURIComponent(serial)}/files/download?path=${encodeURIComponent(remotePath)}&userId=${userId}`,
 
   listProcesses: (serial: string) =>
     requestJson<{ processes: RunningProcess[] }>(`/api/devices/${encodeURIComponent(serial)}/processes`),
@@ -270,6 +328,15 @@ export const api = {
     };
   },
 
+  sendPowerKeyEvent: (serial: string, action: 'power' | 'wakeup' | 'sleep') =>
+    requestJson<{ ok: boolean; output: string }>(`/api/devices/${encodeURIComponent(serial)}/power/keyevent`, {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    }),
+
+  getScrcpyCapabilities: () =>
+    requestJson<{ capabilities: ScrcpyCapabilities }>('/api/scrcpy/capabilities'),
+
   getScrcpySessions: () => requestJson<{ sessions: ScrcpySession[] }>('/api/scrcpy/sessions'),
 
   startScrcpy: (opts: {
@@ -282,6 +349,7 @@ export const api = {
     showTouches?: boolean;
     noAudio?: boolean;
     borderless?: boolean;
+    fullscreen?: boolean;
     noControl?: boolean;
     alwaysOnTop?: boolean;
     lockOrientation?: string;
@@ -356,11 +424,16 @@ export const api = {
       method: 'POST',
     }),
 
-  retryOperation: (id: string, onlyFailed = true) =>
-    requestJson<{ job: OperationJob }>(`/api/operations/${encodeURIComponent(id)}/retry`, {
+  retryOperation: (
+    id: string,
+    opts: boolean | { onlyFailed?: boolean; itemIds?: string[]; includeUnknownResult?: boolean } = true,
+  ) => {
+    const payload = typeof opts === 'boolean' ? { onlyFailed: opts } : opts;
+    return requestJson<{ job: OperationJob }>(`/api/operations/${encodeURIComponent(id)}/retry`, {
       method: 'POST',
-      body: JSON.stringify({ onlyFailed }),
-    }),
+      body: JSON.stringify(payload),
+    });
+  },
 
   revertOperation: (id: string) =>
     requestJson<{ job: OperationJob }>(`/api/operations/${encodeURIComponent(id)}/revert`, {
@@ -421,10 +494,18 @@ export const api = {
     }),
 
   exportSettingsBackup: (serial: string) =>
-    requestJson<{ ok: boolean; fileName: string; filePath: string }>(
+    requestJson<{ ok: boolean; fileName: string; filePath: string; sha256?: string }>(
       `/api/devices/${encodeURIComponent(serial)}/backup/settings-export`,
       { method: 'POST' },
     ),
+
+  getSettingsBackupContent: (id: string) =>
+    requestJson<{
+      id: string;
+      generatedAt?: string;
+      serial?: string;
+      settings?: Record<string, Record<string, string>>;
+    }>(`/api/backups/${encodeURIComponent(id)}/settings-content`),
 
   restoreSettingsBackup: (serial: string, id: string) =>
     requestJson<{ ok: boolean; applied: number; failed: number }>(

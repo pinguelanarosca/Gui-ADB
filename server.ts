@@ -12,7 +12,9 @@ import { LocalStore } from './server/storage';
 import { GitAutoUpdater } from './server/updater/gitUpdater';
 import { SupervisorHandoff } from './server/updater/supervisor';
 
-const IS_AI_STUDIO_CONTAINER = process.env.DISABLE_HMR === 'true';
+const IS_AI_STUDIO_CONTAINER =
+  process.env.DISABLE_HMR === 'true' ||
+  (process.env.PORT === '3000' && process.env.ADB_CC_LOCAL_ONLY !== '1' && !process.env.ADB_CC_HOST);
 const BIND_HOST = process.env.ADB_CC_HOST || (IS_AI_STUDIO_CONTAINER ? '0.0.0.0' : '127.0.0.1');
 const LOCAL_ONLY = process.env.ADB_CC_LOCAL_ONLY === '1' || BIND_HOST === '127.0.0.1';
 
@@ -90,6 +92,46 @@ function hasSystemdRunUser(): boolean {
   }
 }
 
+function isSupervisorLockActive(lockPath: string): boolean {
+  if (!fs.existsSync(lockPath)) return false;
+  try {
+    const data = JSON.parse(fs.readFileSync(lockPath, 'utf-8')) as { pid?: number };
+    if (data?.pid) {
+      process.kill(data.pid, 0);
+      return true;
+    }
+  } catch {
+    // stale or invalid lock
+  }
+  return false;
+}
+
+async function waitForSupervisorReady(
+  readyFile: string,
+  childState: { exited: boolean; code: number | null; error?: string },
+  timeoutMs = 8000,
+): Promise<{ ready: boolean; error?: string }> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(readyFile)) {
+      try {
+        const parsed = JSON.parse(fs.readFileSync(readyFile, 'utf-8')) as { ok?: boolean };
+        if (parsed?.ok) return { ready: true };
+      } catch {
+        // file still settling
+      }
+    }
+    if (childState.exited) {
+      return {
+        ready: false,
+        error: childState.error || `Supervisor encerrou antes de confirmar prontidão (código ${childState.code ?? 'desconhecido'}).`,
+      };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 80));
+  }
+  return { ready: false, error: 'Timeout aguardando sinal de prontidão do supervisor antes de encerrar servidor atual.' };
+}
+
 const BOOT_COMMIT = readBootCommit(appDir);
 const BOOT_VERSION = readBootVersion(appDir);
 
@@ -111,10 +153,17 @@ const updater = new GitAutoUpdater(appDir, store, undefined, {
         process.env.ADB_CC_MANAGED_BY_SYSTEMD === '1' || process.env.ADB_CC_ALLOW_SELF_RESTART === '1';
 
       if (supervisorEnabled) {
+        const lockFile = path.join(dataDir, 'updater-supervisor.lock');
+        if (isSupervisorLockActive(lockFile)) {
+          return { ok: false, error: 'Já existe um supervisor de atualização em execução.' };
+        }
+
         const handoffPath = path.join(dataDir, 'updater-handoff.json');
+        const readyFile = path.join(dataDir, `updater-ready-${Date.now()}.json`);
         const trustedRuntime = prepareTrustedSupervisorRuntime(dir, backupDir, dataDir);
         const systemdMode = process.env.ADB_CC_MANAGED_BY_SYSTEMD === '1';
         const scopeUnit = `adb-cc-supervisor-${Date.now()}`;
+        const useSystemdScope = systemdMode && hasSystemdRunUser();
 
         const handoff: SupervisorHandoff = {
           appDir: dir,
@@ -126,7 +175,9 @@ const updater = new GitAutoUpdater(appDir, store, undefined, {
           oldPid: process.pid,
           expectedPort: PORT,
           runtimeCopyDir: trustedRuntime.runtimeDir,
-          systemdScopeUnit: systemdMode ? scopeUnit : undefined,
+          systemdScopeUnit: useSystemdScope ? scopeUnit : undefined,
+          readyFile,
+          lockFile,
           mode: systemdMode ? 'systemd' : 'process',
           systemdService: process.env.ADB_CC_SYSTEMD_SERVICE || 'adb-control-center.service',
           startCommand: {
@@ -154,7 +205,7 @@ const updater = new GitAutoUpdater(appDir, store, undefined, {
         let supCmd = process.execPath;
         let supArgs = ['--import', 'tsx', trustedRuntime.entryFile, '--config', handoffPath];
 
-        if (systemdMode && hasSystemdRunUser()) {
+        if (useSystemdScope) {
           supCmd = 'systemd-run';
           supArgs = [
             '--user',
@@ -171,11 +222,21 @@ const updater = new GitAutoUpdater(appDir, store, undefined, {
           ];
         }
 
+        const childState = { exited: false, code: null as number | null, error: undefined as string | undefined };
         const supChild = spawn(supCmd, supArgs, {
           cwd: trustedRuntime.cwd,
           detached: true,
           stdio: ['ignore', supLogFd, supLogFd],
           env: { ...process.env, NODE_ENV: 'production' },
+        });
+        supChild.on('exit', (code) => {
+          childState.exited = true;
+          childState.code = code;
+        });
+        supChild.on('error', (err) => {
+          childState.exited = true;
+          childState.code = 1;
+          childState.error = err.message;
         });
         supChild.unref();
         try {
@@ -184,10 +245,28 @@ const updater = new GitAutoUpdater(appDir, store, undefined, {
           // ignore
         }
 
+        const readiness = await waitForSupervisorReady(readyFile, childState, 8000);
+        if (!readiness.ready) {
+          if (supChild.pid) {
+            try {
+              process.kill(supChild.pid, 'SIGTERM');
+            } catch {
+              // ignore
+            }
+          }
+          fs.rmSync(readyFile, { force: true });
+          fs.rmSync(handoffPath, { force: true });
+          fs.rmSync(trustedRuntime.runtimeDir, { recursive: true, force: true });
+          return {
+            ok: false,
+            error: readiness.error || 'Supervisor não ficou pronto a tempo; servidor atual mantido ativo.',
+          };
+        }
+
         setTimeout(() => {
           scrcpy.stopAll();
           process.exit(0);
-        }, 450);
+        }, 250);
 
         return { ok: true, supervisedAsync: true };
       }

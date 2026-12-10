@@ -376,3 +376,22 @@ test('filterDirtyLines ignora arquivos gerados pela aplicação e detecta altera
   const dirty = filterDirtyLines(output);
   assert.deepEqual(dirty, [' M scripts/install-ubuntu.sh', ' M server.ts']);
 });
+
+test('GitAutoUpdater bloqueia atualizações concorrentes via lock em disco (apply e supervisor)', async (t) => {
+  const { appDir, dataDir, store } = await setupTempGitRepos(t);
+  const updater = new GitAutoUpdater(appDir, store, new DefaultCommandRunner(), {
+    waitForActiveAdbOps: async () => {},
+    getActiveAdbOpsCount: () => 0,
+    restartApplication: async () => ({ ok: true }),
+  });
+
+  const applyLock = path.join(dataDir, 'updater-apply.lock');
+  fs.writeFileSync(applyLock, JSON.stringify({ pid: process.pid }), 'utf-8');
+  await assert.rejects(() => updater.applyUpdate(), /lock de aplicação em disco/i);
+  fs.unlinkSync(applyLock);
+
+  const supLock = path.join(dataDir, 'updater-supervisor.lock');
+  fs.writeFileSync(supLock, JSON.stringify({ pid: process.pid }), 'utf-8');
+  await assert.rejects(() => updater.applyUpdate(), /já está em andamento/i);
+  fs.unlinkSync(supLock);
+});

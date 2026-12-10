@@ -1,5 +1,5 @@
-import { Activity, Layers, OctagonX, RefreshCw, Search } from 'lucide-react';
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Activity, Layers, OctagonX, RefreshCw, Search, ShieldAlert } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { OperationJob, RunningProcess, RunningServiceInfo } from '../types/adb';
 import { formatBytes } from '../utils/formatters';
@@ -9,6 +9,12 @@ interface ProcessesViewProps {
   userId: number;
   lastCompletedJob?: OperationJob | null;
   onJobEnqueued: () => void;
+}
+
+interface ProcessSamplePoint {
+  at: string;
+  count: number;
+  totalRssBytes: number;
 }
 
 export const ProcessesView: React.FC<ProcessesViewProps> = ({
@@ -22,12 +28,14 @@ export const ProcessesView: React.FC<ProcessesViewProps> = ({
   const [topActivity, setTopActivity] = useState<string | null>(null);
   const [tab, setTab] = useState<'processes' | 'services'>('processes');
   const [sortBy, setSortBy] = useState<'rss' | 'cpu' | 'name'>('rss');
+  const [autoRefreshSec, setAutoRefreshSec] = useState<number>(0);
+  const [sampleHistory, setSampleHistory] = useState<ProcessSamplePoint[]>([]);
   const [loading, setLoading] = useState(false);
   const [search, setSearch] = useState('');
   const [selectedPkgs, setSelectedPkgs] = useState<Set<string>>(new Set());
   const lastReloadJobRef = useRef<string | null>(null);
 
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     if (!serial) return;
     setLoading(true);
     try {
@@ -39,14 +47,32 @@ export const ProcessesView: React.FC<ProcessesViewProps> = ({
       setProcesses(procRes.processes);
       setServices(svcRes.services);
       setTopActivity(topRes.topActivity);
+      const totalRssBytes = procRes.processes.reduce((sum, p) => sum + p.rssKb * 1024, 0);
+      setSampleHistory((prev) => [
+        ...prev.slice(-9),
+        {
+          at: new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+          count: procRes.processes.length,
+          totalRssBytes,
+        },
+      ]);
     } finally {
       setLoading(false);
     }
-  };
+  }, [serial]);
 
   useEffect(() => {
+    setSampleHistory([]);
     void loadData();
-  }, [serial]);
+  }, [loadData]);
+
+  useEffect(() => {
+    if (!serial || autoRefreshSec <= 0) return;
+    const id = setInterval(() => {
+      void loadData();
+    }, autoRefreshSec * 1000);
+    return () => clearInterval(id);
+  }, [serial, autoRefreshSec, loadData]);
 
   useEffect(() => {
     if (!serial || !lastCompletedJob || lastCompletedJob.deviceSerial !== serial) return;
@@ -55,7 +81,7 @@ export const ProcessesView: React.FC<ProcessesViewProps> = ({
       lastReloadJobRef.current = lastCompletedJob.id;
       void loadData();
     }
-  }, [lastCompletedJob, serial]);
+  }, [lastCompletedJob, serial, loadData]);
 
   const filteredProcesses = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -163,7 +189,18 @@ export const ProcessesView: React.FC<ProcessesViewProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label="Intervalo de atualização automática"
+            value={autoRefreshSec}
+            onChange={(e) => setAutoRefreshSec(Number(e.target.value))}
+            className="rounded-xl border border-white/10 bg-[#0B0C14] px-3 py-2 text-xs text-slate-200 focus:border-violet-500 focus:outline-none"
+          >
+            <option value={0}>Auto-refresh: Desligado</option>
+            <option value={3}>Auto-refresh: 3s</option>
+            <option value={5}>Auto-refresh: 5s</option>
+            <option value={10}>Auto-refresh: 10s</option>
+          </select>
           {selectedPkgs.size > 0 && (
             <button
               type="button"
@@ -185,6 +222,19 @@ export const ProcessesView: React.FC<ProcessesViewProps> = ({
         </div>
       </div>
 
+      {sampleHistory.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-white/[0.07] bg-[#121420] px-4 py-2.5 text-[11px]">
+          <span className="font-semibold text-slate-300">Histórico em memória ({sampleHistory.length} amostra(s)):</span>
+          <div className="flex flex-wrap items-center gap-2 font-mono">
+            {sampleHistory.map((pt, idx) => (
+              <span key={`${pt.at}-${idx}`} className="rounded-lg bg-[#0B0C14] border border-white/[0.06] px-2 py-1 text-slate-300">
+                {pt.at} · <strong className="text-violet-300">{formatBytes(pt.totalRssBytes)}</strong> ({pt.count} proc)
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
       {tab === 'processes' ? (
         <div className="rounded-2xl border border-white/[0.07] bg-[#121420] overflow-hidden">
           <div className="overflow-x-auto max-h-[580px] overflow-y-auto">
@@ -204,7 +254,7 @@ export const ProcessesView: React.FC<ProcessesViewProps> = ({
               <tbody className="divide-y divide-white/[0.05]">
                 {filteredProcesses.map((proc) => {
                   const pkgBase = proc.packageName.split(':')[0];
-                  const canForceStop = pkgBase.includes('.');
+                  const canForceStop = pkgBase.includes('.') && !proc.isEssential;
                   return (
                     <tr key={`${proc.pid}-${proc.packageName}`} className="hover:bg-white/[0.02]">
                       <td className="px-4 py-2.5">
@@ -226,8 +276,24 @@ export const ProcessesView: React.FC<ProcessesViewProps> = ({
                         )}
                       </td>
                       <td className="px-3 py-2.5 font-mono tabular-nums text-slate-400">{proc.pid}</td>
-                      <td className="px-3 py-2.5 font-mono text-white truncate max-w-md">{proc.packageName}</td>
-                      <td className="px-3 py-2.5 font-mono text-slate-400">{proc.user}</td>
+                      <td className="px-3 py-2.5 font-mono text-white max-w-md">
+                        <div className="flex items-center gap-2">
+                          <span className="truncate">{proc.packageName}</span>
+                          {proc.isEssential && (
+                            <span
+                              title={proc.essentialReason || 'Componente essencial do sistema'}
+                              className="inline-flex items-center gap-1 rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-sans text-amber-300 shrink-0"
+                            >
+                              <ShieldAlert className="h-3 w-3" />
+                              Essencial
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-3 py-2.5 font-mono text-slate-400">
+                        {proc.user}
+                        {proc.userId !== null && proc.userId !== undefined ? ` (ID ${proc.userId})` : ''}
+                      </td>
                       <td className="px-3 py-2.5 font-mono text-slate-400">{proc.state}</td>
                       <td className="px-3 py-2.5 text-right font-mono tabular-nums text-sky-300">
                         {typeof proc.cpuPercent === 'number' ? `${proc.cpuPercent.toFixed(1)}%` : '—'}
@@ -236,7 +302,7 @@ export const ProcessesView: React.FC<ProcessesViewProps> = ({
                         {formatBytes(proc.rssKb * 1024)}
                       </td>
                       <td className="px-4 py-2.5 text-right">
-                        {canForceStop && (
+                        {canForceStop ? (
                           <button
                             type="button"
                             onClick={() => void handleForceStop([pkgBase])}
@@ -244,7 +310,9 @@ export const ProcessesView: React.FC<ProcessesViewProps> = ({
                           >
                             Forçar Parada
                           </button>
-                        )}
+                        ) : proc.isEssential ? (
+                          <span className="text-[11px] text-slate-500">Protegido</span>
+                        ) : null}
                       </td>
                     </tr>
                   );

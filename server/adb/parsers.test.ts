@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  categorizeFileExtension,
+  classifyAndroidUserType,
   detectOemSkin,
   enrichUsersWithDumpsysUser,
   parseAdbDevicesOutput,
@@ -17,6 +19,7 @@ import {
   parsePsOutput,
   parseRunningServicesOutput,
   parseStorageVolumesOutput,
+  parseUserIdFromPsUser,
   parseUsersOutput,
   parseWifiSsidFromOutput,
 } from './parsers';
@@ -200,4 +203,24 @@ processor : 2
 Hardware : Qualcomm Technologies, Inc SM8450`);
   assert.equal(cpu.cores, 3);
   assert.equal(cpu.hardware, 'Qualcomm Technologies, Inc SM8450');
+});
+
+test('classifyAndroidUserType detecta MIUI Second Space/XSpace, parseUserIdFromPsUser e categorizeFileExtension', () => {
+  assert.equal(classifyAndroidUserType(10, 'Segundo Espaço', '1010'), 'clone');
+  assert.equal(classifyAndroidUserType(12, 'Second Space', '1010'), 'clone');
+  assert.equal(classifyAndroidUserType(999, 'Apps Duplos', '1010', 'miui.os.usertype.XSPACE'), 'clone');
+
+  assert.equal(parseUserIdFromPsUser('u0_a210'), 0);
+  assert.equal(parseUserIdFromPsUser('u10_a45'), 10);
+  assert.equal(parseUserIdFromPsUser('u999_a12'), 999);
+  assert.equal(parseUserIdFromPsUser('system'), null);
+  assert.equal(parseUserIdFromPsUser('root'), null);
+
+  assert.equal(categorizeFileExtension('.MP4'), 'Vídeos');
+  assert.equal(categorizeFileExtension('.heic'), 'Imagens');
+  assert.equal(categorizeFileExtension('.flac'), 'Áudio');
+  assert.equal(categorizeFileExtension('.pdf'), 'Documentos');
+  assert.equal(categorizeFileExtension('.apks'), 'APKs');
+  assert.equal(categorizeFileExtension('.7z'), 'Compactados');
+  assert.equal(categorizeFileExtension('.bin'), 'Outros');
 });

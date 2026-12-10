@@ -26,6 +26,8 @@ export const PermissionsView: React.FC<PermissionsViewProps> = ({
   const [loadingApps, setLoadingApps] = useState(false);
   const [loadingPerms, setLoadingPerms] = useState(false);
   const [appOpFeedback, setAppOpFeedback] = useState<string | null>(null);
+  const [comparePkg, setComparePkg] = useState('');
+  const [comparePerms, setComparePerms] = useState<AppPermissionInfo[]>([]);
   const lastReloadJobRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -78,6 +80,34 @@ export const PermissionsView: React.FC<PermissionsViewProps> = ({
   }, [apps, appFilter]);
 
   const runtimePerms = useMemo(() => permissions.filter((p) => p.isRuntime), [permissions]);
+
+  useEffect(() => {
+    if (!serial || !comparePkg) {
+      setComparePerms([]);
+      return;
+    }
+    api
+      .getAppPermissions(serial, comparePkg)
+      .then((res) => setComparePerms(res.permissions))
+      .catch(() => setComparePerms([]));
+  }, [serial, comparePkg]);
+
+  const compareSummary = useMemo(() => {
+    if (!comparePkg) return null;
+    const aMap = new Map(permissions.map((p) => [p.shortName, p]));
+    const bMap = new Map(comparePerms.map((p) => [p.shortName, p]));
+    const shared: string[] = [];
+    const onlyA: string[] = [];
+    const onlyB: string[] = [];
+    for (const k of aMap.keys()) {
+      if (bMap.has(k)) shared.push(k);
+      else onlyA.push(k);
+    }
+    for (const k of bMap.keys()) {
+      if (!aMap.has(k)) onlyB.push(k);
+    }
+    return { shared: shared.sort(), onlyA: onlyA.sort(), onlyB: onlyB.sort() };
+  }, [permissions, comparePerms, comparePkg]);
 
   const filteredPerms = useMemo(() => {
     return permissions.filter((p) => {
@@ -265,6 +295,60 @@ export const PermissionsView: React.FC<PermissionsViewProps> = ({
               )}
             </div>
 
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-white/[0.06] bg-[#0B0C14] p-2.5 text-xs">
+              <span className="text-slate-400">Comparar permissões com:</span>
+              <select
+                aria-label="Comparar permissões com outro app"
+                value={comparePkg}
+                onChange={(e) => setComparePkg(e.target.value)}
+                className="flex-1 min-w-[180px] rounded-lg border border-white/10 bg-[#121420] px-2.5 py-1 font-mono text-[11px] text-white"
+              >
+                <option value="">Nenhum (visualização simples)</option>
+                {apps
+                  .filter((a) => a.packageName !== selectedPkg)
+                  .map((a) => (
+                    <option key={a.packageName} value={a.packageName}>
+                      {a.packageName}
+                    </option>
+                  ))}
+              </select>
+            </div>
+
+            {compareSummary && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 rounded-xl border border-white/[0.06] bg-[#0B0C14] p-3 text-[11px]">
+                <div>
+                  <div className="font-semibold text-violet-300 mb-1">
+                    Exclusivas ({compareSummary.onlyA.length})
+                  </div>
+                  <div className="max-h-24 overflow-y-auto font-mono text-slate-300 space-y-0.5">
+                    {compareSummary.onlyA.map((s) => (
+                      <div key={s} className="truncate">{s}</div>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <div className="font-semibold text-emerald-300 mb-1">
+                    Em Ambos ({compareSummary.shared.length})
+                  </div>
+                  <div className="max-h-24 overflow-y-auto font-mono text-slate-300 space-y-0.5">
+                    {compareSummary.shared.map((s) => (
+                      <div key={s} className="truncate">{s}</div>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <div className="font-semibold text-sky-300 mb-1">
+                    Apenas em {comparePkg.split('.').pop()} ({compareSummary.onlyB.length})
+                  </div>
+                  <div className="max-h-24 overflow-y-auto font-mono text-slate-300 space-y-0.5">
+                    {compareSummary.onlyB.map((s) => (
+                      <div key={s} className="truncate">{s}</div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="max-h-[480px] overflow-y-auto divide-y divide-white/[0.05]">
               {filteredPerms.length === 0 ? (
                 <div className="py-8 text-center text-xs text-slate-400">
@@ -274,8 +358,19 @@ export const PermissionsView: React.FC<PermissionsViewProps> = ({
                 filteredPerms.map((perm) => (
                   <div key={perm.name} className="flex items-center justify-between gap-3 py-3">
                     <div className="min-w-0">
-                      <div className="text-xs font-semibold text-white">{perm.shortName}</div>
-                      <div className="text-[11px] font-mono text-slate-500 truncate">{perm.name}</div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-semibold text-white">{perm.shortName}</span>
+                        <span
+                          className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                            perm.isRuntime
+                              ? 'bg-sky-500/15 text-sky-300 border border-sky-500/25'
+                              : 'bg-slate-700/40 text-slate-400 border border-white/10'
+                          }`}
+                        >
+                          {perm.isRuntime ? 'Runtime' : 'Instalação (Imutável)'}
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono text-slate-500 truncate mt-0.5">{perm.name}</div>
                     </div>
 
                     <div className="flex items-center gap-3 shrink-0">
@@ -300,7 +395,7 @@ export const PermissionsView: React.FC<PermissionsViewProps> = ({
                           {perm.granted ? 'Revogar' : 'Conceder'}
                         </button>
                       ) : (
-                        <span className="text-[11px] text-slate-500">Instalação</span>
+                        <span className="text-[11px] text-slate-500">Somente leitura</span>
                       )}
                     </div>
                   </div>

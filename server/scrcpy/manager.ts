@@ -1,7 +1,11 @@
-import { ChildProcess, spawn } from 'child_process';
+import { ChildProcess, execFile, spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
+import { promisify } from 'util';
 import { isValidDeviceSerial } from '../adb/safety';
+import { ScrcpyCapabilities } from '../types';
+
+const execFileAsync = promisify(execFile);
 
 export interface ScrcpyOptions {
   serial: string;
@@ -13,6 +17,7 @@ export interface ScrcpyOptions {
   showTouches?: boolean;
   noAudio?: boolean;
   borderless?: boolean;
+  fullscreen?: boolean;
   noControl?: boolean;
   alwaysOnTop?: boolean;
   lockOrientation?: string;
@@ -30,11 +35,42 @@ export interface ScrcpySessionInfo {
   logs: string[];
 }
 
+export function parseScrcpyCapabilities(versionOut: string, helpOut: string, available: boolean): ScrcpyCapabilities {
+  const verMatch = versionOut.match(/scrcpy\s+([\d.]+)/i);
+  const help = helpOut || '';
+  return {
+    available,
+    version: verMatch ? verMatch[1] : null,
+    supportsFullscreen: help.includes('--fullscreen'),
+    supportsNoAudio: help.includes('--no-audio'),
+    supportsNoControl: help.includes('--no-control'),
+    supportsNoClipboardAutosync: help.includes('--no-clipboard-autosync'),
+    orientationFlag: help.includes('--lock-video-orientation') || !help.includes('--orientation=') ? 'lock-video-orientation' : 'orientation',
+  };
+}
+
 export class ScrcpyManager {
   private sessions = new Map<string, { proc: ChildProcess; info: ScrcpySessionInfo }>();
+  private cachedCapabilities: ScrcpyCapabilities | null = null;
 
   getSessions(): ScrcpySessionInfo[] {
     return Array.from(this.sessions.values()).map((s) => s.info);
+  }
+
+  async detectCapabilities(): Promise<ScrcpyCapabilities> {
+    if (this.cachedCapabilities) return this.cachedCapabilities;
+    try {
+      const [verRes, helpRes] = await Promise.all([
+        execFileAsync('scrcpy', ['--version'], { timeout: 4000 }),
+        execFileAsync('scrcpy', ['--help'], { timeout: 4000 }).catch(() => ({ stdout: '', stderr: '' })),
+      ]);
+      this.cachedCapabilities = parseScrcpyCapabilities(verRes.stdout || '', helpRes.stdout || '', true);
+      return this.cachedCapabilities;
+    } catch {
+      const fallback = parseScrcpyCapabilities('', '', false);
+      this.cachedCapabilities = fallback;
+      return fallback;
+    }
   }
 
   async startSession(opts: ScrcpyOptions, exportDir: string): Promise<ScrcpySessionInfo> {
@@ -46,6 +82,7 @@ export class ScrcpyManager {
       this.stopSession(opts.serial);
     }
 
+    const caps = await this.detectCapabilities();
     const args: string[] = ['--serial', opts.serial];
 
     if (opts.maxSize && Number.isFinite(opts.maxSize) && opts.maxSize >= 360 && opts.maxSize <= 2560) {
@@ -62,11 +99,16 @@ export class ScrcpyManager {
     if (opts.showTouches) args.push('--show-touches');
     if (opts.noAudio) args.push('--no-audio');
     if (opts.borderless) args.push('--window-borderless');
+    if (opts.fullscreen) args.push('--fullscreen');
     if (opts.noControl) args.push('--no-control');
     if (opts.alwaysOnTop) args.push('--always-on-top');
     if (opts.noClipboardAutosync) args.push('--no-clipboard-autosync');
     if (opts.lockOrientation && ['0', '1', '2', '3'].includes(String(opts.lockOrientation))) {
-      args.push(`--lock-video-orientation=${opts.lockOrientation}`);
+      args.push(
+        caps.orientationFlag === 'orientation'
+          ? `--orientation=${['0', '90', '180', '270'][Number(opts.lockOrientation)]}`
+          : `--lock-video-orientation=${opts.lockOrientation}`,
+      );
     }
 
     let recordingPath: string | undefined;

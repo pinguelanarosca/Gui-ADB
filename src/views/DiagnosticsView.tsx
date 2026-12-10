@@ -1,18 +1,20 @@
-import { Battery, Cpu, Download, FileArchive, Network, RefreshCw, Thermometer, Wifi } from 'lucide-react';
+import { Battery, Cpu, Download, FileArchive, Network, RefreshCw, ShieldCheck, Thermometer, Wifi } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
-import { DiagnosticReport } from '../types/adb';
+import { AdbBinaryStatus, DiagnosticReport } from '../types/adb';
 import { formatBytes, formatDuration } from '../utils/formatters';
 
 interface DiagnosticsViewProps {
   serial: string | null;
+  binaries?: AdbBinaryStatus | null;
 }
 
-export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({ serial }) => {
+export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({ serial, binaries }) => {
   const [report, setReport] = useState<DiagnosticReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [bugreportBusy, setBugreportBusy] = useState(false);
   const [bugreportMsg, setBugreportMsg] = useState<string | null>(null);
+  const [maskSensitive, setMaskSensitive] = useState(false);
 
   const loadDiagnostics = async () => {
     if (!serial) return;
@@ -29,13 +31,69 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({ serial }) => {
     void loadDiagnostics();
   }, [serial]);
 
-  const exportJson = () => {
+  const buildSanitizedReport = (r: DiagnosticReport): DiagnosticReport => {
+    if (!maskSensitive) return r;
+    return {
+      ...r,
+      overview: {
+        ...r.overview,
+        serial: '[OFUSCADO]',
+        network: {
+          ...r.overview.network,
+          wifiSsid: r.overview.network.wifiSsid ? '[SSID-OFUSCADO]' : null,
+          ipAddress: r.overview.network.ipAddress ? '[IP-OFUSCADO]' : null,
+        },
+      },
+      connectivity: r.connectivity
+        ? {
+            ...r.connectivity,
+            wifiSsid: r.connectivity.wifiSsid ? '[SSID-OFUSCADO]' : null,
+          }
+        : undefined,
+      networkInterfaces: r.networkInterfaces.map((iface) => ({
+        ...iface,
+        addresses: iface.addresses.map(() => '[IP-OFUSCADO]'),
+      })),
+    };
+  };
+
+  const exportReport = (format: 'json' | 'txt' | 'md') => {
     if (!report) return;
-    const blob = new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' });
+    const safeReport = buildSanitizedReport(report);
+    let content = '';
+    let mime = 'application/json;charset=utf-8';
+    if (format === 'json') {
+      content = JSON.stringify(safeReport, null, 2);
+    } else if (format === 'txt') {
+      mime = 'text/plain;charset=utf-8';
+      content = [
+        `RELATORIO DE DIAGNOSTICO ADB (${safeReport.generatedAt})`,
+        `Dispositivo: ${safeReport.overview.manufacturer} ${safeReport.overview.model} (${safeReport.overview.serial})`,
+        `Android ${safeReport.overview.androidVersion} (API ${safeReport.overview.sdkLevel}) · Build ${safeReport.overview.buildId}`,
+        `CPU: ${safeReport.cpuInfo?.hardware || 'N/D'} (${safeReport.cpuInfo?.cores ?? 0} nucleos)`,
+        `RAM: ${formatBytes(safeReport.overview.memory.totalBytes)} total / ${formatBytes(safeReport.overview.memory.availableBytes)} livre`,
+        `Bateria: ${safeReport.overview.battery.level ?? 'N/D'}% (${safeReport.overview.battery.status}, ${safeReport.overview.battery.temperatureC ?? 'N/D'} C)`,
+        `Wi-Fi: ${safeReport.connectivity?.wifiEnabled ? safeReport.connectivity.wifiSsid || 'Ativo' : 'Desativado'}`,
+        `Sensores (${safeReport.sensors.length}): ${safeReport.sensors.slice(0, 15).join(', ')}`,
+      ].join('\n');
+    } else {
+      mime = 'text/markdown;charset=utf-8';
+      content = [
+        `# Diagnóstico ADB Control Center`,
+        `- **Gerado em:** ${safeReport.generatedAt}`,
+        `- **Aparelho:** ${safeReport.overview.manufacturer} ${safeReport.overview.model} (\`${safeReport.overview.serial}\`)`,
+        `- **Sistema:** Android ${safeReport.overview.androidVersion} (API ${safeReport.overview.sdkLevel}) · ${safeReport.overview.buildId}`,
+        `- **CPU:** ${safeReport.cpuInfo?.hardware || 'N/D'} (${safeReport.cpuInfo?.cores ?? 0} núcleo(s))`,
+        `- **Memória RAM:** ${formatBytes(safeReport.overview.memory.totalBytes)} total / ${formatBytes(safeReport.overview.memory.availableBytes)} livre`,
+        `- **Bateria:** ${safeReport.overview.battery.level ?? 'N/D'}% · ${safeReport.overview.battery.health} · ${safeReport.overview.battery.temperatureC ?? 'N/D'} °C`,
+        `- **Interfaces de Rede:** ${safeReport.networkInterfaces.map((n) => `${n.name} (${n.addresses.join(', ')})`).join('; ')}`,
+      ].join('\n');
+    }
+    const blob = new Blob([content], { type: mime });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `diagnostico-${report.overview.serial}-${Date.now()}.json`;
+    a.download = `diagnostico-${maskSensitive ? 'ofuscado' : report.overview.serial}-${Date.now()}.${format}`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -71,10 +129,34 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({ serial }) => {
   return (
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.07] bg-[#121420] p-4">
-        <div className="text-xs text-slate-400">
-          Leitura direta de <span className="font-mono text-slate-200">dumpsys battery</span>, <span className="font-mono text-slate-200">/proc/meminfo</span>, <span className="font-mono text-slate-200">/proc/cpuinfo</span>, <span className="font-mono text-slate-200">thermal_zone</span>, <span className="font-mono text-slate-200">sensorservice</span> e <span className="font-mono text-slate-200">ip addr</span>.
+        <div className="space-y-1">
+          <div className="text-xs text-slate-400">
+            Leitura direta de <span className="font-mono text-slate-200">dumpsys battery</span>, <span className="font-mono text-slate-200">/proc/meminfo</span>, <span className="font-mono text-slate-200">/proc/cpuinfo</span>, <span className="font-mono text-slate-200">thermal_zone</span>, <span className="font-mono text-slate-200">sensorservice</span> e <span className="font-mono text-slate-200">ip addr</span>.
+          </div>
+          <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono text-slate-400">
+            <span className="inline-flex items-center gap-1 text-emerald-300">
+              <ShieldCheck className="h-3.5 w-3.5" />
+              USB/ADB Autorizado: {serial}
+            </span>
+            {binaries && (
+              <>
+                <span>ADB v{binaries.adbVersion || '—'}</span>
+                <span>scrcpy {binaries.scrcpyAvailable ? `v${binaries.scrcpyVersion}` : 'indisponível'}</span>
+                <span>Git {binaries.gitAvailable ? binaries.gitVersion || 'OK' : 'indisponível'}</span>
+              </>
+            )}
+          </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
+          <label className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#0B0C14] px-3 py-2 text-xs text-slate-300 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={maskSensitive}
+              onChange={(e) => setMaskSensitive(e.target.checked)}
+              className="rounded border-white/20 accent-violet-600"
+            />
+            Ofuscar serial/IP/SSID
+          </label>
           <button
             type="button"
             disabled={bugreportBusy}
@@ -82,17 +164,22 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({ serial }) => {
             className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#181B2A] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-[#22263A] disabled:opacity-40"
           >
             <FileArchive className="h-3.5 w-3.5 text-amber-400" />
-            {bugreportBusy ? 'Gerando Bugreport...' : 'Gerar Bugreport (.zip)'}
+            {bugreportBusy ? 'Gerando Bugreport...' : 'Bugreport (.zip)'}
           </button>
-          <button
-            type="button"
-            disabled={!report}
-            onClick={exportJson}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#181B2A] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-[#22263A] disabled:opacity-40"
-          >
-            <Download className="h-3.5 w-3.5 text-sky-400" />
-            Exportar JSON
-          </button>
+          <div className="flex items-center rounded-xl border border-white/10 bg-[#181B2A] p-0.5">
+            {(['json', 'txt', 'md'] as const).map((fmt) => (
+              <button
+                key={fmt}
+                type="button"
+                disabled={!report}
+                onClick={() => exportReport(fmt)}
+                className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-mono uppercase text-slate-200 hover:bg-white/10 disabled:opacity-40"
+              >
+                <Download className="h-3 w-3 text-sky-400" />
+                {fmt}
+              </button>
+            ))}
+          </div>
           <button
             type="button"
             onClick={() => void loadDiagnostics()}

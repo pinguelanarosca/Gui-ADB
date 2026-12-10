@@ -1,7 +1,7 @@
-import { Camera, MonitorSmartphone, Play, Square, Video } from 'lucide-react';
-import React, { useState } from 'react';
+import { Camera, Download, MonitorSmartphone, Play, Square, Video } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
-import { AdbBinaryStatus, ScrcpySession } from '../types/adb';
+import { AdbBinaryStatus, ScrcpyCapabilities, ScrcpySession } from '../types/adb';
 
 interface ScrcpyViewProps {
   serial: string | null;
@@ -24,14 +24,23 @@ export const ScrcpyView: React.FC<ScrcpyViewProps> = ({
   const [showTouches, setShowTouches] = useState(false);
   const [noAudio, setNoAudio] = useState(false);
   const [borderless, setBorderless] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
   const [noControl, setNoControl] = useState(false);
   const [alwaysOnTop, setAlwaysOnTop] = useState(false);
   const [noClipboardAutosync, setNoClipboardAutosync] = useState(false);
   const [lockOrientation, setLockOrientation] = useState('');
   const [recordName, setRecordName] = useState('');
+  const [capabilities, setCapabilities] = useState<ScrcpyCapabilities | null>(null);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
   const [screenshotUrl, setScreenshotUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    api
+      .getScrcpyCapabilities()
+      .then((res) => setCapabilities(res.capabilities))
+      .catch(() => setCapabilities(null));
+  }, []);
 
   const activeSession = sessions.find((s) => s.serial === serial);
 
@@ -50,6 +59,7 @@ export const ScrcpyView: React.FC<ScrcpyViewProps> = ({
         showTouches,
         noAudio,
         borderless,
+        fullscreen,
         noControl,
         alwaysOnTop,
         noClipboardAutosync,
@@ -65,12 +75,12 @@ export const ScrcpyView: React.FC<ScrcpyViewProps> = ({
     }
   };
 
-  const handleStop = async () => {
-    if (!serial) return;
+  const handleStop = async (targetSerial = serial) => {
+    if (!targetSerial) return;
     setBusy(true);
     try {
-      await api.stopScrcpy(serial);
-      setFeedback('Sessão scrcpy encerrada.');
+      await api.stopScrcpy(targetSerial);
+      setFeedback(`Sessão scrcpy (${targetSerial}) encerrada.`);
       onRefresh();
     } finally {
       setBusy(false);
@@ -97,6 +107,43 @@ export const ScrcpyView: React.FC<ScrcpyViewProps> = ({
       </div>
     );
   }
+
+  const optionsList: Array<{
+    label: string;
+    checked: boolean;
+    setter: React.Dispatch<React.SetStateAction<boolean>>;
+    disabled?: boolean;
+  }> = [
+    { label: 'Manter tela do aparelho acordada (--stay-awake)', checked: stayAwake, setter: setStayAwake },
+    { label: 'Desligar tela física durante espelhamento (--turn-screen-off)', checked: turnScreenOff, setter: setTurnScreenOff },
+    { label: 'Exibir toques na tela (--show-touches)', checked: showTouches, setter: setShowTouches },
+    {
+      label: 'Desativar áudio (--no-audio)',
+      checked: noAudio,
+      setter: setNoAudio,
+      disabled: capabilities ? !capabilities.supportsNoAudio : false,
+    },
+    { label: 'Janela sem bordas (--window-borderless)', checked: borderless, setter: setBorderless },
+    {
+      label: 'Abrir em tela cheia (--fullscreen)',
+      checked: fullscreen,
+      setter: setFullscreen,
+      disabled: capabilities ? !capabilities.supportsFullscreen : false,
+    },
+    {
+      label: 'Modo somente visualização (--no-control)',
+      checked: noControl,
+      setter: setNoControl,
+      disabled: capabilities ? !capabilities.supportsNoControl : false,
+    },
+    { label: 'Janela sempre no topo (--always-on-top)', checked: alwaysOnTop, setter: setAlwaysOnTop },
+    {
+      label: 'Sem sincronia automática de clipboard',
+      checked: noClipboardAutosync,
+      setter: setNoClipboardAutosync,
+      disabled: capabilities ? !capabilities.supportsNoClipboardAutosync : false,
+    },
+  ];
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
@@ -172,7 +219,7 @@ export const ScrcpyView: React.FC<ScrcpyViewProps> = ({
           </div>
           <div>
             <label htmlFor="scrcpy-orientation" className="block text-slate-400 mb-1">
-              Orientação
+              Orientação ({capabilities?.orientationFlag || 'auto'})
             </label>
             <select
               id="scrcpy-orientation"
@@ -190,26 +237,21 @@ export const ScrcpyView: React.FC<ScrcpyViewProps> = ({
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
-          {(
-            [
-              ['Manter tela do aparelho acordada (--stay-awake)', stayAwake, setStayAwake],
-              ['Desligar tela física durante espelhamento (--turn-screen-off)', turnScreenOff, setTurnScreenOff],
-              ['Exibir toques na tela (--show-touches)', showTouches, setShowTouches],
-              ['Desativar áudio (--no-audio)', noAudio, setNoAudio],
-              ['Janela sem bordas (--window-borderless)', borderless, setBorderless],
-              ['Modo somente visualização (--no-control)', noControl, setNoControl],
-              ['Janela sempre no topo (--always-on-top)', alwaysOnTop, setAlwaysOnTop],
-              ['Sem sincronia automática de clipboard', noClipboardAutosync, setNoClipboardAutosync],
-            ] as Array<[string, boolean, React.Dispatch<React.SetStateAction<boolean>>]>
-          ).map(([label, checked, setter]) => (
-            <label key={label} className="flex items-center gap-2.5 rounded-xl bg-[#0B0C14] p-3 cursor-pointer">
+          {optionsList.map((opt) => (
+            <label
+              key={opt.label}
+              className={`flex items-center gap-2.5 rounded-xl bg-[#0B0C14] p-3 ${
+                opt.disabled ? 'opacity-45 cursor-not-allowed' : 'cursor-pointer'
+              }`}
+            >
               <input
                 type="checkbox"
-                checked={checked}
-                onChange={(e) => setter(e.target.checked)}
+                checked={opt.checked}
+                disabled={opt.disabled}
+                onChange={(e) => opt.setter(e.target.checked)}
                 className="rounded border-white/20 accent-violet-600"
               />
-              <span className="text-slate-200">{label}</span>
+              <span className="text-slate-200">{opt.label}</span>
             </label>
           ))}
         </div>
@@ -244,7 +286,7 @@ export const ScrcpyView: React.FC<ScrcpyViewProps> = ({
             <button
               type="button"
               disabled={busy}
-              onClick={handleStop}
+              onClick={() => void handleStop()}
               className="inline-flex items-center gap-2 rounded-xl bg-rose-600 px-5 py-2.5 text-xs font-semibold text-white hover:bg-rose-500"
             >
               <Square className="h-4 w-4" />
@@ -252,6 +294,26 @@ export const ScrcpyView: React.FC<ScrcpyViewProps> = ({
             </button>
           )}
         </div>
+
+        {sessions.length > 0 && (
+          <div className="rounded-xl border border-white/[0.06] bg-[#0B0C14] p-3 space-y-2 text-xs">
+            <div className="font-semibold text-slate-300">Sessões ativas ({sessions.length})</div>
+            {sessions.map((sess) => (
+              <div key={sess.id} className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                <span className="text-slate-200 truncate">
+                  {sess.serial} · PID {sess.pid ?? '—'}{sess.recordingPath ? ` · gravando` : ''}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleStop(sess.serial)}
+                  className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-rose-300 hover:bg-rose-500/20"
+                >
+                  Encerrar
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
 
         {feedback && (
           <div className="rounded-xl border border-violet-500/30 bg-violet-500/10 px-4 py-2.5 text-xs text-violet-200">
@@ -271,16 +333,28 @@ export const ScrcpyView: React.FC<ScrcpyViewProps> = ({
 
       {/* Right Instant Screenshot */}
       <div className="lg:col-span-5 rounded-2xl border border-white/[0.07] bg-[#121420] p-5 space-y-4">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-bold text-white">Captura Instantânea (screencap)</h3>
-          <button
-            type="button"
-            onClick={handleScreenshot}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#181B2A] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-[#22263A]"
-          >
-            <Camera className="h-3.5 w-3.5 text-sky-400" />
-            Capturar Tela
-          </button>
+          <div className="flex items-center gap-2">
+            {screenshotUrl && (
+              <a
+                href={screenshotUrl}
+                download={`captura-${serial}-${Date.now()}.png`}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#181B2A] px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-[#22263A]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Baixar PNG
+              </a>
+            )}
+            <button
+              type="button"
+              onClick={handleScreenshot}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#181B2A] px-3 py-1.5 text-xs font-medium text-slate-200 hover:bg-[#22263A]"
+            >
+              <Camera className="h-3.5 w-3.5 text-sky-400" />
+              Capturar Tela
+            </button>
+          </div>
         </div>
 
         <div className="mx-auto max-w-[260px] aspect-[9/18] rounded-2xl border border-white/10 bg-[#090A10] flex items-center justify-center overflow-hidden p-2">

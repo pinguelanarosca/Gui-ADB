@@ -233,8 +233,11 @@ export default function App() {
     void loadOperations();
   };
 
-  const handleRetryJob = async (id: string) => {
-    await api.retryOperation(id, true);
+  const handleRetryJob = async (
+    id: string,
+    opts: boolean | { onlyFailed?: boolean; itemIds?: string[]; includeUnknownResult?: boolean } = true,
+  ) => {
+    await api.retryOperation(id, opts);
     void loadOperations();
   };
 
@@ -308,7 +311,11 @@ export default function App() {
               serial={activeReadySerial}
               userId={selectedUserId}
               protectEssential={appSettings?.protectEssentialPackages ?? true}
+              activeJobs={activeJobs}
+              recentJobs={operationHistory}
               lastCompletedJob={lastCompletedJob}
+              onCancelJob={(id) => void handleCancelJob(id)}
+              onRetryJob={(id, opts) => handleRetryJob(id, opts)}
               onJobEnqueued={() => void loadOperations()}
             />
           )}
@@ -389,7 +396,7 @@ export default function App() {
           )}
 
           {activeSection === 'diagnostics' && (
-            <DiagnosticsView serial={activeReadySerial} />
+            <DiagnosticsView serial={activeReadySerial} binaries={binaries} />
           )}
 
           {activeSection === 'logs' && <LogsView serial={activeReadySerial} />}
@@ -414,7 +421,7 @@ export default function App() {
               recentJobs={operationHistory}
               queuePaused={queuePaused}
               onPauseResume={() => void handleToggleQueuePause()}
-              onRetryJob={(id) => void handleRetryJob(id)}
+              onRetryJob={(id, opts) => handleRetryJob(id, opts)}
               onCancelJob={(id) => void handleCancelJob(id)}
               onJobEnqueued={() => void loadOperations()}
             />
@@ -423,6 +430,7 @@ export default function App() {
           {activeSection === 'history' && (
             <HistoryView
               history={operationHistory}
+              onRetryJob={(id, opts) => handleRetryJob(id, opts)}
               onReverted={() => void loadOperations()}
             />
           )}

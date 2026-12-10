@@ -4,6 +4,7 @@ import multer from 'multer';
 import os from 'os';
 import path from 'path';
 import { AdbRunner } from './adb/runner';
+import { analyzeSplitApkSelection, formatApkInstallError } from './adb/apkSplit';
 import { parseLogcatLine } from './adb/parsers';
 import {
   isSafeAndroidPath,
@@ -36,6 +37,7 @@ export interface CreateApiAppOptions {
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 const LOOPBACK_REMOTE_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
 const VALID_OP_TYPES = new Set<OperationType>([
+  'app_install',
   'app_uninstall',
   'app_disable',
   'app_enable',
@@ -335,15 +337,105 @@ export function createApiApp(opts: CreateApiAppOptions): Express {
     res.status(ok ? 200 : 400).json({ ok, output: result.stdout || result.stderr });
   });
 
+  app.post('/api/devices/:serial/apps/:packageName/open-settings', async (req, res) => {
+    const { serial, packageName } = req.params;
+    const userId = isValidUserId((req.body as { userId?: number }).userId ?? 0);
+    if (!isValidDeviceSerial(serial) || !isValidPackageName(packageName) || userId === null) {
+      res.status(400).json({ error: 'Parâmetros inválidos.' });
+      return;
+    }
+    const result = await adb.openAppSettings(serial, packageName, userId);
+    const ok = result.exitCode === 0;
+    res.status(ok ? 200 : 400).json({ ok, output: result.stdout || result.stderr });
+  });
+
+  app.get('/api/apps/exported', (_req, res) => {
+    const exported = adb.listExportedApks(store.getSettings().defaultExportDir);
+    res.json({ exported });
+  });
+
+  app.post('/api/devices/:serial/apps/reinstall-exported', (req, res) => {
+    const { serial } = req.params;
+    const body = (req.body || {}) as { packages?: string[]; userId?: number; downgrade?: boolean };
+    const userId = isValidUserId(body.userId ?? 0);
+    const downgrade = Boolean(body.downgrade);
+    const packages = Array.isArray(body.packages) ? body.packages.filter((p) => isValidPackageName(p)) : [];
+
+    if (!isValidDeviceSerial(serial) || userId === null || packages.length === 0) {
+      res.status(400).json({ error: 'Dispositivo, usuário ou lista de pacotes exportados inválida.' });
+      return;
+    }
+
+    const apksBaseDir = path.resolve(store.getSettings().defaultExportDir, 'apks');
+    const stagedRoot = path.join(store.getDataDirectory(), 'staged-apks');
+    const batchDir = path.join(stagedRoot, `reinstall-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+    fs.mkdirSync(batchDir, { recursive: true });
+
+    const stagedItems: Array<{ target: string; params: Record<string, unknown> }> = [];
+    try {
+      for (const pkg of packages) {
+        const pkgDir = resolveContainedPath(apksBaseDir, pkg);
+        if (!pkgDir || !fs.existsSync(pkgDir)) continue;
+        const apkFiles = fs
+          .readdirSync(pkgDir, { withFileTypes: true })
+          .filter((f) => f.isFile() && f.name.toLowerCase().endsWith('.apk'))
+          .map((f) => f.name)
+          .sort((a, b) => (a === 'base.apk' ? -1 : b === 'base.apk' ? 1 : a.localeCompare(b)));
+        if (apkFiles.length === 0) continue;
+
+        const pkgStageDir = path.join(batchDir, pkg);
+        fs.mkdirSync(pkgStageDir, { recursive: true });
+        const stagedPaths: string[] = [];
+        for (const apkName of apkFiles) {
+          const srcFile = resolveContainedPath(pkgDir, apkName);
+          const dstFile = resolveContainedPath(pkgStageDir, apkName);
+          if (!srcFile || !dstFile) continue;
+          fs.copyFileSync(srcFile, dstFile);
+          stagedPaths.push(dstFile);
+        }
+        if (stagedPaths.length > 0) {
+          stagedItems.push({
+            target: pkg,
+            params: {
+              localPath: stagedPaths[0],
+              localPaths: stagedPaths,
+              downgrade,
+            },
+          });
+        }
+      }
+
+      if (stagedItems.length === 0) {
+        fs.rmSync(batchDir, { recursive: true, force: true });
+        res.status(404).json({ error: 'Nenhum APK exportado encontrado localmente para os pacotes informados.' });
+        return;
+      }
+
+      const job = opQueue.enqueue({
+        title: `Reinstalar APK(s) exportado(s) (${stagedItems.length})`,
+        type: 'app_install',
+        deviceSerial: serial,
+        userId,
+        destructive: false,
+        items: stagedItems,
+      });
+      res.json({ job });
+    } catch (err) {
+      fs.rmSync(batchDir, { recursive: true, force: true });
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Erro ao preparar reinstalação de APKs exportados.' });
+    }
+  });
+
   app.post('/api/devices/:serial/apps/install', upload.single('apk'), async (req, res) => {
     const { serial } = req.params;
     const apkPath = req.file?.path;
+    const originalName = req.file?.originalname || '';
     const userId = isValidUserId((req.body as { userId?: string }).userId ?? 0);
     const downgrade = (req.body as { downgrade?: string }).downgrade === 'true';
 
     try {
-      if (!isValidDeviceSerial(serial) || !apkPath || userId === null) {
-        res.status(400).json({ error: 'Arquivo APK, usuário ou dispositivo inválido.' });
+      if (!isValidDeviceSerial(serial) || !apkPath || userId === null || !originalName.toLowerCase().endsWith('.apk')) {
+        res.status(400).json({ error: 'Arquivo .apk, usuário ou dispositivo inválido.' });
         return;
       }
       const args = ['install', '-r', '--user', String(userId)];
@@ -353,10 +445,77 @@ export function createApiApp(opts: CreateApiAppOptions): Express {
       const ok = result.exitCode === 0 && result.stdout.includes('Success');
       res.status(ok ? 200 : 400).json({
         ok,
-        output: result.stdout || result.stderr,
+        output: ok ? result.stdout : formatApkInstallError(result.stdout || result.stderr),
       });
     } finally {
       if (apkPath) fs.rmSync(apkPath, { force: true });
+    }
+  });
+
+  app.post('/api/devices/:serial/apps/install-independent', upload.array('apks', 24), async (req, res) => {
+    const { serial } = req.params;
+    const files = Array.isArray(req.files) ? req.files : [];
+    const userId = isValidUserId((req.body as { userId?: string }).userId ?? 0);
+    const downgrade = (req.body as { downgrade?: string }).downgrade === 'true';
+
+    const cleanupUploaded = () => {
+      for (const f of files) {
+        fs.rmSync(f.path, { force: true });
+      }
+    };
+
+    if (!isValidDeviceSerial(serial) || files.length === 0 || userId === null) {
+      cleanupUploaded();
+      res.status(400).json({ error: 'Envie ao menos um arquivo .apk válido e dispositivo autorizado.' });
+      return;
+    }
+
+    const nonApk = files.find((f) => !f.originalname.toLowerCase().endsWith('.apk'));
+    if (nonApk) {
+      cleanupUploaded();
+      res.status(400).json({ error: `Arquivo inválido (${nonApk.originalname}). Selecione apenas arquivos .apk.` });
+      return;
+    }
+
+    const stagedRoot = path.join(store.getDataDirectory(), 'staged-apks');
+    const batchDir = path.join(stagedRoot, `batch-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+    fs.mkdirSync(batchDir, { recursive: true });
+
+    const stagedItems: Array<{ target: string; params: Record<string, unknown> }> = [];
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const f = files[i];
+        const safeName = `${i}-${path.basename(f.originalname).replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+        const destPath = resolveContainedPath(batchDir, safeName);
+        if (!destPath) {
+          throw new Error(`Nome de arquivo inseguro: ${f.originalname}`);
+        }
+        fs.copyFileSync(f.path, destPath);
+        fs.rmSync(f.path, { force: true });
+        stagedItems.push({
+          target: f.originalname,
+          params: {
+            localPath: destPath,
+            originalName: f.originalname,
+            downgrade,
+          },
+        });
+      }
+
+      const job = opQueue.enqueue({
+        title: `Instalar APKs independentes (${stagedItems.length} arquivo${stagedItems.length > 1 ? 's' : ''})`,
+        type: 'app_install',
+        deviceSerial: serial,
+        userId,
+        destructive: false,
+        items: stagedItems,
+      });
+
+      res.json({ job });
+    } catch (err) {
+      cleanupUploaded();
+      fs.rmSync(batchDir, { recursive: true, force: true });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao preparar fila de instalação de APKs.' });
     }
   });
 
@@ -371,16 +530,39 @@ export function createApiApp(opts: CreateApiAppOptions): Express {
         res.status(400).json({ error: 'Envie ao menos um arquivo APK válido (Base + Splits) e dispositivo válido.' });
         return;
       }
+      const analysis = analyzeSplitApkSelection(files.map((f) => f.originalname));
+      if (!analysis.valid || !analysis.baseApk) {
+        res.status(400).json({ error: analysis.reason || 'Conjunto de Split APKs inválido para install-multiple.' });
+        return;
+      }
+
+      const remaining = [...files];
+      const takeByName = (name: string) => {
+        const idx = remaining.findIndex((f) => f.originalname === name);
+        if (idx >= 0) return remaining.splice(idx, 1)[0];
+        return null;
+      };
+
+      const orderedFiles = [];
+      const baseFile = takeByName(analysis.baseApk);
+      if (baseFile) orderedFiles.push(baseFile);
+      for (const splitName of analysis.splitApks) {
+        const sf = takeByName(splitName);
+        if (sf) orderedFiles.push(sf);
+      }
+
       const args = ['install-multiple', '-r', '--user', String(userId)];
       if (downgrade) args.push('-d');
-      for (const f of files) {
+      for (const f of orderedFiles) {
         args.push(f.path);
       }
       const result = await adb.runDeviceAdb(serial, args, 180000);
       const ok = result.exitCode === 0 && result.stdout.includes('Success');
       res.status(ok ? 200 : 400).json({
         ok,
-        output: result.stdout || result.stderr,
+        baseApk: analysis.baseApk,
+        splitCount: analysis.splitApks.length,
+        output: ok ? result.stdout : formatApkInstallError(result.stdout || result.stderr),
       });
     } finally {
       for (const f of files) {
@@ -534,23 +716,26 @@ export function createApiApp(opts: CreateApiAppOptions): Express {
   // Cleaner & Storage
   app.get('/api/devices/:serial/cleaner/scan', async (req, res) => {
     const { serial } = req.params;
-    if (!isValidDeviceSerial(serial)) {
-      res.status(400).json({ error: 'Serial inválido.' });
+    const userId = isValidUserId(req.query.userId ?? 0);
+    if (!isValidDeviceSerial(serial) || userId === null) {
+      res.status(400).json({ error: 'Serial ou usuário inválido.' });
       return;
     }
-    const categories = await adb.scanCleanableItems(serial);
+    const categories = await adb.scanCleanableItems(serial, userId);
     res.json({ categories });
   });
 
   app.get('/api/devices/:serial/storage/analyze', async (req, res) => {
     const { serial } = req.params;
     const basePath = String(req.query.path || '/sdcard');
+    const userId = isValidUserId(req.query.userId ?? 0);
     const minLargeMb = Math.min(4096, Math.max(1, Number(req.query.minLargeMb || 25) || 25));
-    if (!isValidDeviceSerial(serial) || !isSafeAndroidPath(basePath)) {
+    const minAgeDays = Math.min(3650, Math.max(1, Number(req.query.minAgeDays || 90) || 90));
+    if (!isValidDeviceSerial(serial) || userId === null || !isSafeAndroidPath(basePath, userId)) {
       res.status(400).json({ error: 'Parâmetros inválidos.' });
       return;
     }
-    const analysis = await adb.analyzeStorage(serial, basePath, minLargeMb);
+    const analysis = await adb.analyzeStorage(serial, basePath, minLargeMb, userId, minAgeDays);
     res.json({ analysis });
   });
 
@@ -568,71 +753,115 @@ export function createApiApp(opts: CreateApiAppOptions): Express {
   app.get('/api/devices/:serial/files', async (req, res) => {
     const { serial } = req.params;
     const dir = String(req.query.path || '/sdcard');
-    if (!isValidDeviceSerial(serial) || !isSafeAndroidPath(dir)) {
+    const userId = isValidUserId(req.query.userId ?? 0);
+    if (!isValidDeviceSerial(serial) || userId === null || !isSafeAndroidPath(dir, userId)) {
       res.status(400).json({ error: 'Parâmetros inválidos.' });
       return;
     }
     try {
-      const entries = await adb.listFiles(serial, dir);
+      const entries = await adb.listFiles(serial, dir, userId);
       res.json({ path: dir, entries });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Erro ao listar arquivos.' });
     }
   });
 
-  app.post('/api/devices/:serial/files/mkdir', async (req, res) => {
+  app.get('/api/devices/:serial/files/exists', async (req, res) => {
     const { serial } = req.params;
-    const { dirPath } = req.body as { dirPath?: string };
-    if (!isValidDeviceSerial(serial) || !isSafeAndroidPath(dirPath || '')) {
+    const remotePath = String(req.query.path || '');
+    const userId = isValidUserId(req.query.userId ?? 0);
+    if (!isValidDeviceSerial(serial) || userId === null || !isSafeAndroidPath(remotePath, userId)) {
       res.status(400).json({ error: 'Parâmetros inválidos.' });
       return;
     }
-    const result = await adb.mkdirAndroid(serial, dirPath || '');
+    const exists = await adb.existsAndroidPath(serial, remotePath, userId);
+    res.json({ path: remotePath, exists });
+  });
+
+  app.post('/api/devices/:serial/files/mkdir', async (req, res) => {
+    const { serial } = req.params;
+    const { dirPath, userId: rawUid } = req.body as { dirPath?: string; userId?: number };
+    const userId = isValidUserId(rawUid ?? 0);
+    if (!isValidDeviceSerial(serial) || userId === null || !isSafeAndroidPath(dirPath || '', userId)) {
+      res.status(400).json({ error: 'Parâmetros inválidos.' });
+      return;
+    }
+    const result = await adb.mkdirAndroid(serial, dirPath || '', userId);
     res.status(result.exitCode === 0 ? 200 : 400).json({ ok: result.exitCode === 0, output: result.stderr || result.stdout });
   });
 
   app.post('/api/devices/:serial/files/rename', async (req, res) => {
     const { serial } = req.params;
-    const { oldPath, newPath } = req.body as { oldPath?: string; newPath?: string };
-    if (!isValidDeviceSerial(serial) || !isSafeAndroidPath(oldPath || '') || !isSafeAndroidPath(newPath || '')) {
+    const { oldPath, newPath, overwrite, userId: rawUid } = req.body as {
+      oldPath?: string;
+      newPath?: string;
+      overwrite?: boolean;
+      userId?: number;
+    };
+    const userId = isValidUserId(rawUid ?? 0);
+    if (
+      !isValidDeviceSerial(serial) ||
+      userId === null ||
+      !isSafeAndroidPath(oldPath || '', userId) ||
+      !isSafeAndroidPath(newPath || '', userId)
+    ) {
       res.status(400).json({ error: 'Parâmetros inválidos.' });
       return;
     }
-    const result = await adb.renameAndroid(serial, oldPath || '', newPath || '');
+    const result = await adb.renameAndroid(serial, oldPath || '', newPath || '', {
+      overwrite: Boolean(overwrite),
+      userId,
+    });
     res.status(result.exitCode === 0 ? 200 : 400).json({ ok: result.exitCode === 0, output: result.stderr || result.stdout });
   });
 
   app.post('/api/devices/:serial/files/copy', async (req, res) => {
     const { serial } = req.params;
-    const { srcPath, destPath } = req.body as { srcPath?: string; destPath?: string };
-    if (!isValidDeviceSerial(serial) || !isSafeAndroidPath(srcPath || '') || !isSafeAndroidPath(destPath || '')) {
+    const { srcPath, destPath, overwrite, userId: rawUid } = req.body as {
+      srcPath?: string;
+      destPath?: string;
+      overwrite?: boolean;
+      userId?: number;
+    };
+    const userId = isValidUserId(rawUid ?? 0);
+    if (
+      !isValidDeviceSerial(serial) ||
+      userId === null ||
+      !isSafeAndroidPath(srcPath || '', userId) ||
+      !isSafeAndroidPath(destPath || '', userId)
+    ) {
       res.status(400).json({ error: 'Parâmetros inválidos.' });
       return;
     }
-    const result = await adb.copyAndroid(serial, srcPath || '', destPath || '');
+    const result = await adb.copyAndroid(serial, srcPath || '', destPath || '', {
+      overwrite: Boolean(overwrite),
+      userId,
+    });
     res.status(result.exitCode === 0 ? 200 : 400).json({ ok: result.exitCode === 0, output: result.stderr || result.stdout });
   });
 
   app.get('/api/devices/:serial/files/checksum', async (req, res) => {
     const { serial } = req.params;
     const remotePath = String(req.query.path || '');
-    if (!isValidDeviceSerial(serial) || !isSafeAndroidPath(remotePath)) {
+    const userId = isValidUserId(req.query.userId ?? 0);
+    if (!isValidDeviceSerial(serial) || userId === null || !isSafeAndroidPath(remotePath, userId)) {
       res.status(400).json({ error: 'Parâmetros inválidos.' });
       return;
     }
-    const checksums = await adb.getFileChecksum(serial, remotePath);
+    const checksums = await adb.getFileChecksum(serial, remotePath, userId);
     res.json({ path: remotePath, ...checksums });
   });
 
   app.get('/api/devices/:serial/files/preview', async (req, res) => {
     const { serial } = req.params;
     const remotePath = String(req.query.path || '');
-    if (!isValidDeviceSerial(serial) || !isSafeAndroidPath(remotePath)) {
+    const userId = isValidUserId(req.query.userId ?? 0);
+    if (!isValidDeviceSerial(serial) || userId === null || !isSafeAndroidPath(remotePath, userId)) {
       res.status(400).json({ error: 'Parâmetros inválidos.' });
       return;
     }
     try {
-      const preview = await adb.previewTextFile(serial, remotePath);
+      const preview = await adb.previewTextFile(serial, remotePath, 65536, userId);
       res.json({ path: remotePath, ...preview });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Não foi possível visualizar o arquivo.' });
@@ -643,18 +872,20 @@ export function createApiApp(opts: CreateApiAppOptions): Express {
     const { serial } = req.params;
     const uploadedPath = req.file?.path;
     const destDir = String((req.body as { destDir?: string }).destDir || '/sdcard/Download');
+    const overwrite = String((req.body as { overwrite?: string }).overwrite || '') === 'true';
+    const userId = isValidUserId((req.body as { userId?: string }).userId ?? 0);
     try {
-      if (!isValidDeviceSerial(serial) || !req.file || !uploadedPath || !isSafeAndroidPath(destDir)) {
+      if (!isValidDeviceSerial(serial) || userId === null || !req.file || !uploadedPath || !isSafeAndroidPath(destDir, userId)) {
         res.status(400).json({ error: 'Arquivo ou caminho de destino inválido.' });
         return;
       }
       const safeName = path.basename(req.file.originalname).replace(/[/\\]/g, '_');
       const androidTarget = path.posix.join(destDir, safeName);
-      if (!isSafeAndroidPath(androidTarget)) {
+      if (!isSafeAndroidPath(androidTarget, userId)) {
         res.status(400).json({ error: 'Nome de arquivo de destino inseguro.' });
         return;
       }
-      const result = await adb.pushFile(serial, uploadedPath, androidTarget);
+      const result = await adb.pushFile(serial, uploadedPath, androidTarget, { overwrite, userId });
       res.status(result.exitCode === 0 ? 200 : 400).json({
         ok: result.exitCode === 0,
         target: androidTarget,
@@ -668,13 +899,14 @@ export function createApiApp(opts: CreateApiAppOptions): Express {
   app.get('/api/devices/:serial/files/download', async (req, res) => {
     const { serial } = req.params;
     const remotePath = String(req.query.path || '');
-    if (!isValidDeviceSerial(serial) || !isSafeAndroidPath(remotePath)) {
+    const userId = isValidUserId(req.query.userId ?? 0);
+    if (!isValidDeviceSerial(serial) || userId === null || !isSafeAndroidPath(remotePath, userId)) {
       res.status(400).json({ error: 'Caminho inválido.' });
       return;
     }
     const baseName = path.posix.basename(remotePath).replace(/[^a-zA-Z0-9._-]/g, '_');
     const tmpDest = path.join(uploadDir, `pull-${Date.now()}-${baseName}`);
-    const result = await adb.pullFile(serial, remotePath, tmpDest);
+    const result = await adb.pullFile(serial, remotePath, tmpDest, userId);
     if (result.exitCode !== 0 || !fs.existsSync(tmpDest)) {
       res.status(400).json({ error: result.stderr || 'Falha ao transferir arquivo do dispositivo.' });
       return;
@@ -776,7 +1008,26 @@ export function createApiApp(opts: CreateApiAppOptions): Express {
     res.send(png);
   });
 
+  app.post('/api/devices/:serial/power/keyevent', async (req, res) => {
+    const { serial } = req.params;
+    const action = String((req.body as { action?: string })?.action || 'power');
+    if (!isValidDeviceSerial(serial) || !['power', 'wakeup', 'sleep'].includes(action)) {
+      res.status(400).json({ error: 'Parâmetros de energia inválidos.' });
+      return;
+    }
+    const result = await adb.sendPowerKeyEvent(serial, action as 'power' | 'wakeup' | 'sleep');
+    res.status(result.exitCode === 0 ? 200 : 400).json({
+      ok: result.exitCode === 0,
+      output: result.stdout || result.stderr,
+    });
+  });
+
   // Scrcpy
+  app.get('/api/scrcpy/capabilities', async (_req, res) => {
+    const capabilities = await scrcpy.detectCapabilities();
+    res.json({ capabilities });
+  });
+
   app.get('/api/scrcpy/sessions', (_req, res) => {
     res.json({ sessions: scrcpy.getSessions() });
   });
@@ -1003,8 +1254,16 @@ export function createApiApp(opts: CreateApiAppOptions): Express {
 
   app.post('/api/operations/:id/retry', (req, res) => {
     try {
-      const onlyFailed = (req.body as { onlyFailed?: boolean })?.onlyFailed !== false;
-      const job = opQueue.retryJob(req.params.id, onlyFailed);
+      const body = (req.body || {}) as {
+        onlyFailed?: boolean;
+        itemIds?: string[];
+        includeUnknownResult?: boolean;
+      };
+      const job = opQueue.retryJob(req.params.id, {
+        onlyFailed: body.onlyFailed,
+        itemIds: Array.isArray(body.itemIds) ? body.itemIds : undefined,
+        includeUnknownResult: Boolean(body.includeUnknownResult),
+      });
       res.json({ job });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Não foi possível reexecutar.' });
@@ -1059,6 +1318,10 @@ export function createApiApp(opts: CreateApiAppOptions): Express {
       return;
     }
     fs.rmSync(targetPath, { recursive: true, force: true });
+    const manifestPath = resolveContainedPath(path.join(backupsDir, '.manifests'), `${id}.json`);
+    if (manifestPath && fs.existsSync(manifestPath)) {
+      fs.rmSync(manifestPath, { force: true });
+    }
     res.json({ deleted: true });
   });
 
@@ -1106,8 +1369,14 @@ export function createApiApp(opts: CreateApiAppOptions): Express {
       });
       return;
     }
-    res.json({ ok: true, filePath: destFile, sizeBytes, output });
-  });
+      const sha256 = adb.computeFileSha256(destFile);
+      adb.writeBackupManifest(store.getSettings().defaultExportDir, fileName, {
+        deviceSerial: serial,
+        sha256,
+        notes: `includeApk=${Boolean(body.includeApk)} sharedStorage=${Boolean(body.sharedStorage)}`,
+      });
+      res.json({ ok: true, filePath: destFile, sizeBytes, sha256, output });
+    });
 
   app.post('/api/devices/:serial/backup/restore-ab', upload.single('backup'), async (req, res) => {
     const { serial } = req.params;
@@ -1161,7 +1430,8 @@ export function createApiApp(opts: CreateApiAppOptions): Express {
     }
 
     const safeSerial = serial.replace(/[^a-zA-Z0-9._-]/g, '_');
-    const destDir = resolveContainedPath(getBackupsDir(store), `snapshot-${safeSerial}-${Date.now()}`);
+    const dirName = `snapshot-${safeSerial}-${Date.now()}`;
+    const destDir = resolveContainedPath(getBackupsDir(store), dirName);
     if (!destDir) {
       res.status(400).json({ error: 'Destino inválido.' });
       return;
@@ -1169,6 +1439,10 @@ export function createApiApp(opts: CreateApiAppOptions): Express {
     const snap = await adb.pullDirectorySnapshot(serial, requestedDirs, destDir);
     const pulled = snap.copiedDirs;
     const failed = snap.errors;
+    adb.writeBackupManifest(store.getSettings().defaultExportDir, dirName, {
+      deviceSerial: serial,
+      notes: `Pastas: ${pulled.join(', ') || 'nenhuma'}`,
+    });
     res.json({ ok: pulled.length > 0 || failed.length === 0, destDir, pulled, failed });
   });
 
@@ -1208,7 +1482,8 @@ export function createApiApp(opts: CreateApiAppOptions): Express {
       return;
     }
     const safeSerial = serial.replace(/[^a-zA-Z0-9._-]/g, '_');
-    const destFile = resolveContainedPath(getBackupsDir(store), `settings-${safeSerial}-${Date.now()}.json`);
+    const fileName = `settings-${safeSerial}-${Date.now()}.json`;
+    const destFile = resolveContainedPath(getBackupsDir(store), fileName);
     if (!destFile) {
       res.status(400).json({ error: 'Destino inválido.' });
       return;
@@ -1221,7 +1496,36 @@ export function createApiApp(opts: CreateApiAppOptions): Express {
     };
     fs.mkdirSync(path.dirname(destFile), { recursive: true });
     fs.writeFileSync(destFile, JSON.stringify(payload, null, 2), 'utf-8');
-    res.json({ ok: true, fileName: path.basename(destFile), filePath: destFile, snapshot: payload });
+    const sha256 = adb.computeFileSha256(destFile);
+    adb.writeBackupManifest(store.getSettings().defaultExportDir, fileName, {
+      deviceSerial: serial,
+      sha256,
+      notes: 'Snapshot system/secure/global',
+    });
+    res.json({ ok: true, fileName: path.basename(destFile), filePath: destFile, sha256, snapshot: payload });
+  });
+
+  app.get('/api/backups/:id/settings-content', (req, res) => {
+    const { id } = req.params;
+    if (!isSafeBackupId(id) || !id.endsWith('.json')) {
+      res.status(400).json({ error: 'Snapshot JSON inválido.' });
+      return;
+    }
+    const targetPath = resolveContainedPath(getBackupsDir(store), id);
+    if (!targetPath || !fs.existsSync(targetPath)) {
+      res.status(404).json({ error: 'Snapshot não encontrado.' });
+      return;
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(targetPath, 'utf-8')) as {
+        generatedAt?: string;
+        serial?: string;
+        settings?: Record<string, Record<string, string>>;
+      };
+      res.json({ id, ...parsed });
+    } catch {
+      res.status(400).json({ error: 'Não foi possível ler o snapshot JSON.' });
+    }
   });
 
   app.post('/api/devices/:serial/backup/settings-restore', async (req, res) => {

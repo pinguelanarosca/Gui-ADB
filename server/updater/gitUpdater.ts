@@ -5,7 +5,14 @@ import path from 'path';
 import { promisify } from 'util';
 import { DEFAULT_UPDATER_BRANCH, DEFAULT_UPDATER_REPO_URL, LocalStore } from '../storage';
 import { GitCommitInfo, UpdaterConfig, UpdaterPhase, UpdaterStatus } from '../types';
-import { cleanAppFilesExceptPreserved, copyTreeSync, restoreFromBackup } from './supervisor';
+import {
+  acquireFileLock,
+  cleanAppFilesExceptPreserved,
+  copyTreeSync,
+  isFileLockActive,
+  releaseFileLock,
+  restoreFromBackup,
+} from './supervisor';
 
 export { cleanAppFilesExceptPreserved, copyTreeSync };
 
@@ -269,7 +276,12 @@ export class GitAutoUpdater extends EventEmitter {
   }
 
   async checkForUpdates(): Promise<UpdaterStatus> {
-    if (this.updateInProgress) {
+    const dataDir = this.store.getDataDirectory();
+    if (
+      this.updateInProgress ||
+      isFileLockActive(path.join(dataDir, 'updater-apply.lock')) ||
+      isFileLockActive(path.join(dataDir, 'updater-supervisor.lock'))
+    ) {
       return this.getStatus();
     }
 
@@ -367,8 +379,21 @@ export class GitAutoUpdater extends EventEmitter {
   }
 
   async applyUpdate(opts?: { force?: boolean }): Promise<UpdaterStatus> {
-    if (this.updateInProgress) {
-      throw new Error('Uma atualização já está em andamento.');
+    const dataDir = this.store.getDataDirectory();
+    const applyLockPath = path.join(dataDir, 'updater-apply.lock');
+    const supervisorLockPath = path.join(dataDir, 'updater-supervisor.lock');
+
+    if (this.updateInProgress || isFileLockActive(supervisorLockPath)) {
+      throw new Error('Uma atualização ou reinício supervisionado já está em andamento.');
+    }
+
+    if (
+      !acquireFileLock(applyLockPath, {
+        pid: process.pid,
+        startedAt: new Date().toISOString(),
+      })
+    ) {
+      throw new Error('Outra atualização já detém o lock de aplicação em disco.');
     }
 
     this.updateInProgress = true;
@@ -652,6 +677,7 @@ export class GitAutoUpdater extends EventEmitter {
       return this.getStatus();
     } finally {
       fs.rmSync(stagingDir, { recursive: true, force: true });
+      releaseFileLock(applyLockPath);
       this.updateInProgress = false;
     }
   }
@@ -661,6 +687,28 @@ export class GitAutoUpdater extends EventEmitter {
       await restoreFromBackup(this.appDir, backupDir, previousCommit);
     } else if (previousCommit) {
       await this.runner.run('git', ['reset', '--hard', previousCommit], { cwd: this.appDir });
+      await this.runner.run(
+        'git',
+        [
+          'clean',
+          '-fd',
+          '-e',
+          'data',
+          '-e',
+          '.git',
+          '-e',
+          'node_modules',
+          '-e',
+          '.updater-staging',
+          '-e',
+          '.updater-backup',
+          '-e',
+          '.playwright-cli',
+          '-e',
+          '.env',
+        ],
+        { cwd: this.appDir },
+      );
     }
     this.setPhase('rolled_back', 100, `Rollback automático concluído: ${reason}`);
   }

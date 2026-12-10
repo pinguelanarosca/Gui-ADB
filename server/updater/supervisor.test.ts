@@ -397,8 +397,28 @@ test('Supervisor externo real: rejeita servidor saudável que responde com commi
   assert.equal(reloaded.getUpdaterHistory()[0].status, 'rolled_back');
 });
 
-test('probeHealth rejeita porta errada, PID antigo proibido, PID divergente e ausência de commit', async (t) => {
+test('probeHealth rejeita HTTP!=200, service ausente, porta/pid inválidos, PID antigo, PID divergente e ausência de commit', async (t) => {
   const srv = http.createServer((req, res) => {
+    if (req.url === '/http-201') {
+      res.writeHead(201, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, service: 'adb-control-center', commit: 'abc1234', port: 3040, pid: 888 }));
+      return;
+    }
+    if (req.url === '/bad-service') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, service: 'other-service', commit: 'abc1234', port: 3040, pid: 888 }));
+      return;
+    }
+    if (req.url === '/missing-port') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, service: 'adb-control-center', commit: 'abc1234', pid: 888 }));
+      return;
+    }
+    if (req.url === '/missing-pid') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, service: 'adb-control-center', commit: 'abc1234', port: 3040, pid: 0 }));
+      return;
+    }
     if (req.url === '/wrong-port') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true, service: 'adb-control-center', commit: 'abc1234', port: 9999, pid: 100 }));
@@ -429,6 +449,22 @@ test('probeHealth rejeita porta errada, PID antigo proibido, PID divergente e au
   const base = `http://127.0.0.1:${addr.port}`;
   t.after(() => new Promise<void>((resolve) => srv.close(() => resolve())));
 
+  const badStatus = await probeHealth(`${base}/http-201`, 'abc1234', { expectedPort: 3040 });
+  assert.equal(badStatus.healthy, false);
+  assert.match(badStatus.error || '', /HTTP inesperado 201/);
+
+  const badSvc = await probeHealth(`${base}/bad-service`, 'abc1234', { expectedPort: 3040 });
+  assert.equal(badSvc.healthy, false);
+  assert.match(badSvc.error || '', /Serviço inesperado/);
+
+  const missingPort = await probeHealth(`${base}/missing-port`, 'abc1234', { expectedPort: 3040 });
+  assert.equal(missingPort.healthy, false);
+  assert.match(missingPort.error || '', /Porta ausente/);
+
+  const missingPid = await probeHealth(`${base}/missing-pid`, 'abc1234', { expectedPort: 3040 });
+  assert.equal(missingPid.healthy, false);
+  assert.match(missingPid.error || '', /PID ausente/);
+
   const badPort = await probeHealth(`${base}/wrong-port`, 'abc1234', { expectedPort: 3040 });
   assert.equal(badPort.healthy, false);
   assert.match(badPort.error || '', /Porta em \/api\/health/);
@@ -453,7 +489,7 @@ test('probeHealth rejeita porta errada, PID antigo proibido, PID divergente e au
   assert.equal(good.healthy, true);
 });
 
-test('runSupervisedRestart limpa runtimeCopyDir após validação saudável', async (t) => {
+test('runSupervisedRestart emite readyFile no handshake, limpa runtimeCopyDir após sucesso e respeita lock concorrente', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'adb-cc-sup-clean-'));
   const appDir = path.join(tmp, 'app');
   const backupDir = path.join(tmp, 'backup');
@@ -461,28 +497,34 @@ test('runSupervisedRestart limpa runtimeCopyDir após validação saudável', as
   const runtimeCopyDir = path.join(dataDir, 'updater-runtime-123');
   fs.mkdirSync(appDir, { recursive: true });
   fs.mkdirSync(backupDir, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
   fs.mkdirSync(runtimeCopyDir, { recursive: true });
   fs.writeFileSync(path.join(runtimeCopyDir, 'supervisor.ts'), '// runtime copy');
 
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  // 1. Concurrent supervisor lock rejection when held by a live PID
+  const lockFile = path.join(dataDir, 'updater-supervisor.lock');
+  fs.writeFileSync(lockFile, JSON.stringify({ pid: process.pid }), 'utf-8');
+  const lockedRes = await runSupervisedRestart({
+    appDir,
+    backupDir,
+    dataDir,
+    lockFile,
+    fromCommit: '0000000',
+    toCommit: '1111111',
+    healthUrl: 'http://127.0.0.1:9999/api/health',
+    mode: 'process',
+  });
+  assert.equal(lockedRes.ok, false);
+  assert.match(lockedRes.error || '', /outro supervisor/i);
+  fs.unlinkSync(lockFile);
+
+  // 2. Successful readiness handshake + cleanup
   const commit = '11223344556677889900';
-  const port = await getFreePort();
-  const srv = http.createServer((_req, res) => {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: true, service: 'adb-control-center', commit, port, pid: process.pid }));
-  });
-  await new Promise<void>((resolve) => srv.listen(port, '127.0.0.1', resolve));
-
-  t.after(async () => {
-    await new Promise<void>((resolve) => srv.close(() => resolve()));
-    fs.rmSync(tmp, { recursive: true, force: true });
-  });
-
-  // Use a harmless short-lived child process matching a live pid? Better: run in systemd-like poll against already healthy server by passing script that keeps running?
-  // Wait: in process mode, runSupervisedRestart spawns startCommand and checks expectedPid === spawnedHandle.pid.
-  // So point startCommand to a dummy healthy node server on a new free port!
-  await new Promise<void>((resolve) => srv.close(() => resolve()));
   const srvPort = await getFreePort();
   const serverFile = path.join(appDir, 'mini-health.mjs');
+  const readyFile = path.join(dataDir, 'ready-signal.json');
   fs.writeFileSync(
     serverFile,
     `import http from 'node:http';
@@ -499,6 +541,8 @@ s.listen(${srvPort}, '127.0.0.1');
     backupDir,
     dataDir,
     runtimeCopyDir,
+    readyFile,
+    lockFile,
     fromCommit: '0000000',
     toCommit: commit,
     healthUrl: `http://127.0.0.1:${srvPort}/api/health`,
@@ -513,7 +557,6 @@ s.listen(${srvPort}, '127.0.0.1');
     pollIntervalMs: 100,
   });
 
-  // Kill spawned mini-health server cleanly via /api/health pid
   try {
     const h = await fetch(`http://127.0.0.1:${srvPort}/api/health`);
     const j = (await h.json()) as { pid?: number };
@@ -524,4 +567,6 @@ s.listen(${srvPort}, '127.0.0.1');
 
   assert.equal(res.ok, true);
   assert.equal(fs.existsSync(runtimeCopyDir), false);
+  assert.equal(fs.existsSync(readyFile), false);
+  assert.equal(fs.existsSync(lockFile), false);
 });

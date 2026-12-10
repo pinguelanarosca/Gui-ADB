@@ -1,27 +1,52 @@
 import {
   ArrowDownUp,
+  ArrowRightLeft,
+  CheckCircle2,
   Download,
+  FileText,
   Info,
+  Layers,
+  OctagonX,
   Package,
   Play,
   Power,
   RefreshCw,
   RotateCcw,
+  RotateCw,
   Search,
+  Settings,
   ShieldAlert,
   Trash2,
   Upload,
+  X,
+  XCircle,
 } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { ConfirmBatchModal } from '../components/ConfirmBatchModal';
-import { AppCategory, AppPermissionInfo, InstalledApp, OperationJob, OperationType } from '../types/adb';
+import {
+  AndroidUser,
+  AppCategory,
+  AppPermissionInfo,
+  ExportedApkEntry,
+  InstalledApp,
+  OperationJob,
+  OperationType,
+} from '../types/adb';
+import { formatBytes, formatTimestamp, translateOperationStatus } from '../utils/formatters';
 
 interface AppsViewProps {
   serial: string | null;
   userId: number;
   protectEssential: boolean;
+  activeJobs?: OperationJob[];
+  recentJobs?: OperationJob[];
   lastCompletedJob?: OperationJob | null;
+  onCancelJob?: (id: string) => void;
+  onRetryJob?: (
+    id: string,
+    opts?: { onlyFailed?: boolean; itemIds?: string[]; includeUnknownResult?: boolean },
+  ) => Promise<void> | void;
   onJobEnqueued: () => void;
 }
 
@@ -32,7 +57,11 @@ export const AppsView: React.FC<AppsViewProps> = ({
   serial,
   userId,
   protectEssential,
+  activeJobs = [],
+  recentJobs = [],
   lastCompletedJob,
+  onCancelJob,
+  onRetryJob,
   onJobEnqueued,
 }) => {
   const [apps, setApps] = useState<InstalledApp[]>([]);
@@ -51,7 +80,22 @@ export const AppsView: React.FC<AppsViewProps> = ({
 
   const [installingApk, setInstallingApk] = useState(false);
   const [installMessage, setInstallMessage] = useState<string | null>(null);
+  const [installError, setInstallError] = useState<string | null>(null);
+  const [pendingApkFiles, setPendingApkFiles] = useState<File[]>([]);
+  const [allowDowngrade, setAllowDowngrade] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const importListInputRef = useRef<HTMLInputElement>(null);
+
+  const [exportedModalOpen, setExportedModalOpen] = useState(false);
+  const [exportedApks, setExportedApks] = useState<ExportedApkEntry[]>([]);
+  const [loadingExported, setLoadingExported] = useState(false);
+  const [selectedExportedPkgs, setSelectedExportedPkgs] = useState<Set<string>>(new Set());
+
+  const [compareModalOpen, setCompareModalOpen] = useState(false);
+  const [availableUsers, setAvailableUsers] = useState<AndroidUser[]>([]);
+  const [compareTargetUserId, setCompareTargetUserId] = useState<number>(0);
+  const [compareApps, setCompareApps] = useState<InstalledApp[]>([]);
+  const [loadingCompare, setLoadingCompare] = useState(false);
 
   const [pendingBatch, setPendingBatch] = useState<{
     title: string;
@@ -86,7 +130,7 @@ export const AppsView: React.FC<AppsViewProps> = ({
     if (
       lastCompletedJob &&
       lastCompletedJob.deviceSerial === serial &&
-      ['app_uninstall', 'app_disable', 'app_enable', 'app_restore'].includes(lastCompletedJob.type)
+      ['app_install', 'app_uninstall', 'app_disable', 'app_enable', 'app_restore'].includes(lastCompletedJob.type)
     ) {
       void loadApps();
     }
@@ -189,29 +233,280 @@ export const AppsView: React.FC<AppsViewProps> = ({
     }
   };
 
-  const handleApkUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []);
-    if (files.length === 0 || !serial) return;
-    setInstallingApk(true);
+  const handleOpenAppSettings = async (packageName: string) => {
+    if (!serial) return;
+    try {
+      const res = await api.openAppSettings(serial, packageName, userId);
+      setInstallMessage(
+        res.ok ? `Tela de informações do sistema aberta para ${packageName}.` : res.output,
+      );
+    } catch (err) {
+      setInstallError(err instanceof Error ? err.message : 'Não foi possível abrir as configurações do app.');
+    }
+  };
+
+  const handleForceStopApp = async (packageName: string) => {
+    if (!serial) return;
+    await api.enqueueOperation({
+      title: `Forçar parada (${packageName})`,
+      type: 'process_force_stop',
+      deviceSerial: serial,
+      userId,
+      destructive: false,
+      items: [{ target: packageName }],
+    });
+    setInstallMessage(`Comando de parada forçada enfileirado para ${packageName}.`);
+    onJobEnqueued();
+  };
+
+  const handleExportAppsList = (format: 'json' | 'csv' | 'md') => {
+    const rows = filteredApps;
+    let content = '';
+    let mime = 'application/json;charset=utf-8';
+    const ext = format;
+    if (format === 'json') {
+      content = JSON.stringify(rows, null, 2);
+    } else if (format === 'csv') {
+      mime = 'text/csv;charset=utf-8';
+      const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+      content = [
+        'packageName,category,isSystem,isEssential,enabled,installedForUser,apkPath',
+        ...rows.map((a) =>
+          [a.packageName, a.category, a.isSystem, a.isEssential, a.enabled, a.installedForUser, a.apkPath]
+            .map(esc)
+            .join(','),
+        ),
+      ].join('\n');
+    } else {
+      mime = 'text/markdown;charset=utf-8';
+      content = [
+        `# Lista de Aplicativos (${serial} · Perfil ID ${userId})`,
+        '',
+        '| Pacote | Categoria | Estado | Caminho |',
+        '| --- | --- | --- | --- |',
+        ...rows.map(
+          (a) =>
+            `| \`${a.packageName}\` | ${a.category} | ${a.installedForUser ? (a.enabled ? 'Ativo' : 'Desativado') : 'Removido'} | \`${a.apkPath}\` |`,
+        ),
+      ].join('\n');
+    }
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `apps-${serial || 'device'}-user${userId}.${ext}`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportAppsList = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setInstallError(null);
     setInstallMessage(null);
     try {
-      const res =
-        files.length > 1
-          ? await api.installApksMultiple(serial, files, userId)
-          : await api.installApk(serial, files[0], userId);
+      const text = await file.text();
+      let pkgCandidates: string[] = [];
+      if (file.name.toLowerCase().endsWith('.json')) {
+        const parsed = JSON.parse(text) as unknown;
+        if (Array.isArray(parsed)) {
+          pkgCandidates = parsed
+            .map((item) =>
+              typeof item === 'string'
+                ? item.trim()
+                : item && typeof item === 'object' && 'packageName' in item
+                  ? String((item as { packageName: unknown }).packageName).trim()
+                  : '',
+            )
+            .filter(Boolean);
+        }
+      } else {
+        pkgCandidates = text
+          .split(/\r?\n/)
+          .map((l) => l.trim().replace(/^package:/i, ''))
+          .filter((l) => l && !l.startsWith('#'));
+      }
+      const uniqueCandidates = Array.from(new Set(pkgCandidates));
+      const availableSet = new Set(apps.map((a) => a.packageName));
+      const matched = uniqueCandidates.filter((p) => availableSet.has(p));
+      if (matched.length === 0) {
+        setInstallError(
+          `Nenhum dos ${uniqueCandidates.length} pacote(s) importado(s) foi encontrado neste dispositivo/perfil.`,
+        );
+        return;
+      }
+      setFilter('all');
+      setSelected(new Set(matched));
+      setInstallMessage(
+        `Lista importada (${file.name}): ${matched.length} de ${uniqueCandidates.length} pacote(s) localizado(s) e selecionado(s) para ação em lote.`,
+      );
+    } catch (err) {
+      setInstallError(err instanceof Error ? err.message : 'Não foi possível interpretar a lista importada.');
+    }
+  };
+
+  const openExportedApksModal = async () => {
+    setExportedModalOpen(true);
+    setLoadingExported(true);
+    setSelectedExportedPkgs(new Set());
+    try {
+      const res = await api.listExportedApks();
+      setExportedApks(res.exported);
+    } catch (err) {
+      setInstallError(err instanceof Error ? err.message : 'Erro ao listar APKs exportados.');
+    } finally {
+      setLoadingExported(false);
+    }
+  };
+
+  const handleReinstallExported = async () => {
+    if (!serial || selectedExportedPkgs.size === 0) return;
+    try {
+      const res = await api.reinstallExportedApks(
+        serial,
+        Array.from(selectedExportedPkgs),
+        userId,
+        allowDowngrade,
+      );
+      setExportedModalOpen(false);
+      setInstallMessage(
+        `Reinstalação em fila criada (${res.job.totalItems} pacote(s) exportado(s) para o perfil ${userId}).`,
+      );
+      onJobEnqueued();
+    } catch (err) {
+      setInstallError(err instanceof Error ? err.message : 'Erro ao reinstalar APKs exportados.');
+    }
+  };
+
+  const openCompareModal = async () => {
+    if (!serial) return;
+    setCompareModalOpen(true);
+    setLoadingCompare(true);
+    try {
+      const usersRes = await api.listUsers(serial);
+      setAvailableUsers(usersRes.users);
+      const other = usersRes.users.find((u) => u.id !== userId) || usersRes.users[0];
+      const targetId = other ? other.id : 0;
+      setCompareTargetUserId(targetId);
+      const appsRes = await api.listApps(serial, targetId);
+      setCompareApps(appsRes.apps);
+    } catch (err) {
+      setInstallError(err instanceof Error ? err.message : 'Erro ao comparar aplicativos entre perfis.');
+    } finally {
+      setLoadingCompare(false);
+    }
+  };
+
+  const loadCompareTarget = async (targetUid: number) => {
+    if (!serial) return;
+    setCompareTargetUserId(targetUid);
+    setLoadingCompare(true);
+    try {
+      const res = await api.listApps(serial, targetUid);
+      setCompareApps(res.apps);
+    } finally {
+      setLoadingCompare(false);
+    }
+  };
+
+  const compareSummary = useMemo(() => {
+    const aSet = new Set(apps.filter((a) => a.installedForUser).map((a) => a.packageName));
+    const bSet = new Set(compareApps.filter((a) => a.installedForUser).map((a) => a.packageName));
+    const both: string[] = [];
+    const onlyCurrent: string[] = [];
+    const onlyOther: string[] = [];
+    for (const p of aSet) {
+      if (bSet.has(p)) both.push(p);
+      else onlyCurrent.push(p);
+    }
+    for (const p of bSet) {
+      if (!aSet.has(p)) onlyOther.push(p);
+    }
+    both.sort();
+    onlyCurrent.sort();
+    onlyOther.sort();
+    return { both, onlyCurrent, onlyOther };
+  }, [apps, compareApps]);
+
+  const splitPreview = useMemo(() => {
+    if (pendingApkFiles.length <= 1) return { looksLikeSplit: false, reason: '' };
+    const names = pendingApkFiles.map((f) => f.name.trim());
+    const splitRegex =
+      /^(?:split_.*|config\..*|base[-_.](?:arm|x86|armeabi|mdpi|hdpi|xhdpi|xxhdpi|xxxhdpi|tvdpi|nodpi|anydpi|[a-z]{2}(?:_[A-Z]{2})?).*|.*[-_.](?:arm64[-_]?v8a|armeabi[-_]?v7a|x86_64|x86|mdpi|hdpi|xhdpi|xxhdpi|xxxhdpi|tvdpi|nodpi|anydpi))\.apk$/i;
+    const splits = names.filter((n) => n.toLowerCase() !== 'base.apk' && splitRegex.test(n));
+    const nonSplits = names.filter((n) => !splits.includes(n));
+    const looksLikeSplit = splits.length > 0 && nonSplits.length === 1;
+    const reason = looksLikeSplit
+      ? `Base provável: ${nonSplits[0]} + ${splits.length} split(s)`
+      : nonSplits.length > 1
+        ? `Detectados ${nonSplits.length} APKs principais distintos — recomendado usar "APKs Independentes".`
+        : 'Nenhum split (split_*.apk / config.*.apk) detectado.';
+    return { looksLikeSplit, reason };
+  }, [pendingApkFiles]);
+
+  const latestInstallJob = useMemo(() => {
+    const activeInstall = activeJobs.find((j) => j.type === 'app_install' && j.deviceSerial === serial);
+    if (activeInstall) return activeInstall;
+    return recentJobs.find((j) => j.type === 'app_install' && j.deviceSerial === serial) || null;
+  }, [activeJobs, recentJobs, serial]);
+
+  const handleApkUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = '';
+    if (files.length === 0 || !serial) return;
+
+    setInstallMessage(null);
+    setInstallError(null);
+
+    if (files.length > 1) {
+      setPendingApkFiles(files);
+      return;
+    }
+
+    setInstallingApk(true);
+    try {
+      const res = await api.installApk(serial, files[0], userId, allowDowngrade);
       setInstallMessage(
         res.ok
-          ? files.length > 1
-            ? `Split APKs (${files.length} arquivos) instalados com sucesso no perfil ${userId}.`
-            : `APK "${files[0].name}" instalado com sucesso no perfil ${userId}.`
+          ? `APK "${files[0].name}" instalado com sucesso no perfil ${userId}.`
           : res.output,
       );
       await loadApps();
     } catch (err) {
-      setInstallMessage(err instanceof Error ? err.message : 'Erro ao instalar APK.');
+      setInstallError(err instanceof Error ? err.message : 'Erro ao instalar APK.');
     } finally {
       setInstallingApk(false);
-      e.target.value = '';
+    }
+  };
+
+  const handleConfirmMultiApkMode = async (mode: 'independent' | 'split') => {
+    if (!serial || pendingApkFiles.length === 0) return;
+    const files = [...pendingApkFiles];
+    setPendingApkFiles([]);
+    setInstallingApk(true);
+    setInstallMessage(null);
+    setInstallError(null);
+    try {
+      if (mode === 'independent') {
+        const res = await api.installApksIndependent(serial, files, userId, allowDowngrade);
+        setInstallMessage(
+          `Fila "${res.job.title}" criada com ${files.length} APK(s) independentes para o perfil ${userId}.`,
+        );
+        onJobEnqueued();
+      } else {
+        const res = await api.installApksMultiple(serial, files, userId, allowDowngrade);
+        setInstallMessage(
+          res.ok
+            ? `Split APKs (${res.baseApk || files[0].name} + ${res.splitCount ?? files.length - 1} splits) instalados com sucesso no perfil ${userId}.`
+            : res.output,
+        );
+        await loadApps();
+      }
+    } catch (err) {
+      setInstallError(err instanceof Error ? err.message : 'Erro ao instalar múltiplos APKs.');
+    } finally {
+      setInstallingApk(false);
     }
   };
 
@@ -371,7 +666,7 @@ export const AppsView: React.FC<AppsViewProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <input
             ref={fileInputRef}
             type="file"
@@ -379,6 +674,13 @@ export const AppsView: React.FC<AppsViewProps> = ({
             multiple
             className="hidden"
             onChange={handleApkUpload}
+          />
+          <input
+            ref={importListInputRef}
+            type="file"
+            accept=".txt,.json"
+            className="hidden"
+            onChange={handleImportAppsList}
           />
           <button
             type="button"
@@ -389,6 +691,44 @@ export const AppsView: React.FC<AppsViewProps> = ({
             <Upload className="h-3.5 w-3.5" />
             {installingApk ? 'Instalando APK...' : 'Instalar APK(s)'}
           </button>
+          <button
+            type="button"
+            onClick={() => void openExportedApksModal()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#181B2A] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-[#22263A]"
+          >
+            <Package className="h-3.5 w-3.5 text-sky-400" />
+            APKs Locais
+          </button>
+          <button
+            type="button"
+            onClick={() => void openCompareModal()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#181B2A] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-[#22263A]"
+          >
+            <ArrowRightLeft className="h-3.5 w-3.5 text-amber-400" />
+            Comparar Perfis
+          </button>
+          <button
+            type="button"
+            onClick={() => importListInputRef.current?.click()}
+            title="Importar lista (.txt/.json) para selecionar pacotes"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#181B2A] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-[#22263A]"
+          >
+            <FileText className="h-3.5 w-3.5 text-emerald-400" />
+            Importar Lista
+          </button>
+          <div className="flex items-center rounded-xl border border-white/10 bg-[#181B2A] p-0.5">
+            {(['json', 'csv', 'md'] as const).map((fmt) => (
+              <button
+                key={fmt}
+                type="button"
+                onClick={() => handleExportAppsList(fmt)}
+                title={`Exportar lista visível em ${fmt.toUpperCase()}`}
+                className="rounded-lg px-2 py-1.5 text-[11px] font-mono text-slate-300 hover:bg-white/10 hover:text-white uppercase"
+              >
+                {fmt}
+              </button>
+            ))}
+          </div>
           <button
             type="button"
             onClick={loadApps}
@@ -403,6 +743,89 @@ export const AppsView: React.FC<AppsViewProps> = ({
       {installMessage && (
         <div className="rounded-xl border border-violet-500/30 bg-violet-500/10 px-4 py-2.5 text-xs text-violet-200">
           {installMessage}
+        </div>
+      )}
+
+      {installError && (
+        <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-4 py-2.5 text-xs text-rose-200">
+          {installError}
+        </div>
+      )}
+
+      {latestInstallJob && (
+        <div className="rounded-2xl border border-white/[0.07] bg-[#121420] p-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-bold text-white flex items-center gap-2">
+                <Layers className="h-3.5 w-3.5 text-violet-400" />
+                {latestInstallJob.title}
+              </div>
+              <div className="text-[11px] text-slate-400 font-mono mt-0.5">
+                {translateOperationStatus(latestInstallJob.status)} · {latestInstallJob.completedItems}/{latestInstallJob.totalItems} APK(s)
+                {latestInstallJob.currentTarget ? ` · Instalando: ${latestInstallJob.currentTarget}` : ''}
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              {(latestInstallJob.status === 'pending' || latestInstallJob.status === 'running') && onCancelJob && (
+                <button
+                  type="button"
+                  onClick={() => onCancelJob(latestInstallJob.id)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                >
+                  <X className="h-3 w-3" />
+                  Cancelar pendentes
+                </button>
+              )}
+              {(latestInstallJob.status === 'failed' ||
+                latestInstallJob.status === 'partial' ||
+                latestInstallJob.status === 'cancelled') &&
+                onRetryJob && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void Promise.resolve(onRetryJob(latestInstallJob.id, { onlyFailed: true })).catch((err) => {
+                        setInstallError(err instanceof Error ? err.message : 'Não foi possível reexecutar.');
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1 text-[11px] text-sky-300 hover:bg-sky-500/20"
+                  >
+                    <RotateCw className="h-3 w-3" />
+                    Reexecutar falhos
+                  </button>
+                )}
+            </div>
+          </div>
+
+          <div className="h-1.5 w-full rounded-full bg-[#191C2D] overflow-hidden">
+            <div
+              className={`h-full transition-all ${
+                latestInstallJob.status === 'failed'
+                  ? 'bg-rose-500'
+                  : latestInstallJob.status === 'completed'
+                    ? 'bg-emerald-500'
+                    : 'bg-violet-500'
+              }`}
+              style={{ width: `${latestInstallJob.progress}%` }}
+            />
+          </div>
+
+          {latestInstallJob.results.length > 0 && (
+            <div className="max-h-32 overflow-y-auto space-y-1 text-[11px] font-mono">
+              {latestInstallJob.results.map((r, idx) => (
+                <div key={r.itemId || `${r.target}-${idx}`} className="flex items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 text-slate-200 truncate">
+                    {r.success ? (
+                      <CheckCircle2 className="h-3 w-3 text-emerald-400 shrink-0" />
+                    ) : (
+                      <XCircle className="h-3 w-3 text-rose-400 shrink-0" />
+                    )}
+                    <span className="truncate">{r.target}</span>
+                  </span>
+                  <span className="text-slate-400 truncate max-w-[260px]">{r.message}</span>
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -664,24 +1087,66 @@ export const AppsView: React.FC<AppsViewProps> = ({
             )}
 
             <div className="space-y-1.5 text-xs border-t border-white/[0.06] pt-3">
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-2">
                 <span className="text-slate-400">Versão:</span>
                 <span className="font-mono text-slate-200">
                   {loadingInspect ? 'Carregando...' : inspectDetails?.versionName || 'N/D'}
                 </span>
               </div>
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-2">
                 <span className="text-slate-400">Version Code:</span>
                 <span className="font-mono text-slate-200">{inspectDetails?.versionCode || '—'}</span>
               </div>
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-2">
                 <span className="text-slate-400">Target SDK:</span>
                 <span className="font-mono text-slate-200">{inspectDetails?.targetSdk || '—'}</span>
               </div>
-              <div className="flex justify-between">
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400">Tamanho APK(s):</span>
+                <span className="font-mono text-violet-300">
+                  {inspectDetails?.apkSizeBytes ? formatBytes(Number(inspectDetails.apkSizeBytes)) : '—'}
+                  {inspectDetails?.splitCount && Number(inspectDetails.splitCount) > 0
+                    ? ` (base + ${inspectDetails.splitCount} split)`
+                    : ''}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400">Instalado em:</span>
+                <span className="font-mono text-slate-300 text-right">
+                  {inspectDetails?.firstInstallTime ? formatTimestamp(inspectDetails.firstInstallTime) : '—'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
+                <span className="text-slate-400">Atualizado em:</span>
+                <span className="font-mono text-slate-300 text-right">
+                  {inspectDetails?.lastUpdateTime ? formatTimestamp(inspectDetails.lastUpdateTime) : '—'}
+                </span>
+              </div>
+              <div className="flex justify-between gap-2">
                 <span className="text-slate-400">Instalador:</span>
                 <span className="font-mono text-slate-200">{inspectDetails?.installer || 'Sistema / Sideload'}</span>
               </div>
+            </div>
+
+            <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => void handleOpenAppSettings(inspectPkg.packageName)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#181B2A] px-2.5 py-1.5 text-[11px] text-sky-300 hover:bg-[#22263A]"
+              >
+                <Settings className="h-3 w-3" />
+                Config. no Sistema
+              </button>
+              {inspectPkg.installedForUser && (
+                <button
+                  type="button"
+                  onClick={() => void handleForceStopApp(inspectPkg.packageName)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-600/15 px-2.5 py-1.5 text-[11px] text-amber-300 hover:bg-amber-600/25"
+                >
+                  <OctagonX className="h-3 w-3" />
+                  Forçar Parada
+                </button>
+              )}
             </div>
 
             <div className="border-t border-white/[0.06] pt-3">
@@ -724,6 +1189,241 @@ export const AppsView: React.FC<AppsViewProps> = ({
           }
         }}
       />
+
+      {pendingApkFiles.length > 1 && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-xl rounded-2xl border border-white/10 bg-[#121420] p-5 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-white">
+                  Modo de Instalação Múltipla ({pendingApkFiles.length} arquivos .apk)
+                </h3>
+                <p className="text-xs text-slate-400 mt-1">
+                  Escolha se estes arquivos são vários aplicativos separados ou componentes Split de um único aplicativo.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPendingApkFiles([])}
+                className="rounded-lg p-1 text-slate-400 hover:bg-white/5 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="max-h-32 overflow-y-auto rounded-xl border border-white/[0.06] bg-[#0B0C14] p-3 space-y-1 text-[11px] font-mono text-slate-300">
+              {pendingApkFiles.map((f, idx) => (
+                <div key={`${f.name}-${idx}`} className="flex justify-between gap-2">
+                  <span className="truncate">{f.name}</span>
+                  <span className="text-slate-500 shrink-0">{(f.size / (1024 * 1024)).toFixed(2)} MB</span>
+                </div>
+              ))}
+            </div>
+
+            <div
+              className={`rounded-xl border px-3 py-2 text-xs ${
+                splitPreview.looksLikeSplit
+                  ? 'border-sky-500/30 bg-sky-500/10 text-sky-200'
+                  : 'border-amber-500/30 bg-amber-500/10 text-amber-200'
+              }`}
+            >
+              {splitPreview.reason}
+            </div>
+
+            <label className="flex items-center gap-2 text-xs text-slate-300">
+              <input
+                type="checkbox"
+                checked={allowDowngrade}
+                onChange={(e) => setAllowDowngrade(e.target.checked)}
+                className="rounded border-white/20 bg-[#0B0C14] accent-violet-600"
+              />
+              Permitir downgrade de versão (`adb install -d`)
+            </label>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              <button
+                type="button"
+                onClick={() => void handleConfirmMultiApkMode('independent')}
+                className="flex flex-col items-start gap-1 rounded-xl border border-violet-500/40 bg-violet-600/20 p-3.5 text-left hover:bg-violet-600/30 transition-colors"
+              >
+                <span className="text-xs font-bold text-white">APKs Independentes (Fila Individual)</span>
+                <span className="text-[11px] text-slate-300">
+                  Instala cada arquivo separadamente (`adb install`), com fila, progresso individual e reexecução de falhos.
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleConfirmMultiApkMode('split')}
+                className={`flex flex-col items-start gap-1 rounded-xl border p-3.5 text-left transition-colors ${
+                  splitPreview.looksLikeSplit
+                    ? 'border-sky-500/40 bg-sky-600/20 hover:bg-sky-600/30'
+                    : 'border-white/10 bg-[#181B2A] hover:bg-[#22263A]'
+                }`}
+              >
+                <span className="text-xs font-bold text-white">Split APKs (Mesmo Aplicativo)</span>
+                <span className="text-[11px] text-slate-300">
+                  Instalação atômica única (`adb install-multiple`) para `base.apk` + splits de arquitetura/densidade.
+                </span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Exported APKs Local Library Modal */}
+      {exportedModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-2xl rounded-2xl border border-white/10 bg-[#121420] p-5 shadow-2xl space-y-4 text-xs">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-white">Biblioteca Local de APKs Exportados</h3>
+                <p className="text-slate-400 mt-1">
+                  Reinstale no perfil ID {userId} pacotes exportados previamente do próprio ou de outro aparelho.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExportedModalOpen(false)}
+                className="rounded-lg p-1 text-slate-400 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="max-h-72 overflow-y-auto divide-y divide-white/[0.05] rounded-xl border border-white/[0.06] bg-[#0B0C14]">
+              {loadingExported ? (
+                <div className="p-6 text-center text-slate-400">Carregando APKs exportados...</div>
+              ) : exportedApks.length === 0 ? (
+                <div className="p-6 text-center text-slate-400">
+                  Nenhum APK exportado encontrado localmente. Use "Exportar APK" para salvar pacotes.
+                </div>
+              ) : (
+                exportedApks.map((entry) => (
+                  <label
+                    key={entry.packageName}
+                    className="flex items-center justify-between gap-3 px-3.5 py-2.5 cursor-pointer hover:bg-white/[0.02]"
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={selectedExportedPkgs.has(entry.packageName)}
+                        onChange={() => {
+                          setSelectedExportedPkgs((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(entry.packageName)) next.delete(entry.packageName);
+                            else next.add(entry.packageName);
+                            return next;
+                          });
+                        }}
+                        className="rounded border-white/20 accent-violet-600"
+                      />
+                      <span className="min-w-0">
+                        <span className="block font-mono text-white truncate">{entry.packageName}</span>
+                        <span className="block text-[11px] text-slate-500 font-mono truncate">
+                          {entry.files.length} arquivo(s): {entry.files.join(', ')}
+                        </span>
+                      </span>
+                    </span>
+                    <span className="font-mono text-violet-300 shrink-0">{formatBytes(entry.totalBytes)}</span>
+                  </label>
+                ))
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <label className="flex items-center gap-2 text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={allowDowngrade}
+                  onChange={(e) => setAllowDowngrade(e.target.checked)}
+                  className="rounded border-white/20 accent-violet-600"
+                />
+                Permitir downgrade (`-d`)
+              </label>
+              <button
+                type="button"
+                disabled={selectedExportedPkgs.size === 0}
+                onClick={() => void handleReinstallExported()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-4 py-2 font-semibold text-white hover:bg-violet-500 disabled:opacity-40"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                Reinstalar Selecionados ({selectedExportedPkgs.size})
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Profile Apps Comparison Modal */}
+      {compareModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-3xl rounded-2xl border border-white/10 bg-[#121420] p-5 shadow-2xl space-y-4 text-xs">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-white">Comparar Aplicativos Entre Perfis</h3>
+                <p className="text-slate-400 mt-0.5">
+                  Perfil atual: <strong className="text-white">ID {userId}</strong> vs perfil selecionado
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCompareModalOpen(false)}
+                className="rounded-lg p-1 text-slate-400 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <label htmlFor="compare-user-select" className="text-slate-300">
+                Comparar com:
+              </label>
+              <select
+                id="compare-user-select"
+                value={compareTargetUserId}
+                onChange={(e) => void loadCompareTarget(Number(e.target.value))}
+                className="rounded-xl border border-white/10 bg-[#0B0C14] px-3 py-1.5 font-mono text-white"
+              >
+                {availableUsers.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    ID {u.id} · {u.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {loadingCompare ? (
+              <div className="py-8 text-center text-slate-400">Comparando pacotes instalados...</div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                {[
+                  [`Apenas no Perfil ${userId}`, compareSummary.onlyCurrent, 'text-violet-300'],
+                  ['Em Ambos os Perfis', compareSummary.both, 'text-emerald-300'],
+                  [`Apenas no Perfil ${compareTargetUserId}`, compareSummary.onlyOther, 'text-sky-300'],
+                ].map(([heading, list, cls]) => (
+                  <div key={String(heading)} className="rounded-xl border border-white/[0.06] bg-[#0B0C14] p-3">
+                    <div className={`font-semibold mb-2 ${cls}`}>
+                      {heading} ({(list as string[]).length})
+                    </div>
+                    <div className="max-h-60 overflow-y-auto space-y-1 font-mono text-[11px] text-slate-300">
+                      {(list as string[]).length === 0 ? (
+                        <div className="text-slate-500">Nenhum pacote</div>
+                      ) : (
+                        (list as string[]).map((pkg) => (
+                          <div key={pkg} className="truncate">
+                            {pkg}
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

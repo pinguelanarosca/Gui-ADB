@@ -1,4 +1,5 @@
 import { execFile, spawn, ChildProcess } from 'child_process';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
@@ -16,14 +17,17 @@ import {
   DeviceOverview,
   DiagnosticReport,
   DuplicateGroup,
+  ExportedApkEntry,
   InstalledApp,
   LargeFileItem,
   RunningProcess,
   RunningServiceInfo,
   StorageAnalysisResult,
+  StorageCategorySummary,
   StorageVolumeInfo,
 } from '../types';
 import {
+  categorizeFileExtension,
   detectOemSkin,
   enrichUsersWithDumpsysUser,
   parseAdbDevicesOutput,
@@ -39,11 +43,14 @@ import {
   parsePsOutput,
   parseRunningServicesOutput,
   parseStorageVolumesOutput,
+  parseUserIdFromPsUser,
   parseUsersOutput,
   parseWifiSsidFromOutput,
 } from './parsers';
 import {
   classifyPackage,
+  getUserStorageBase,
+  isEssentialPackage,
   isSafeAndroidPath,
   isSafeUserName,
   isValidDeviceSerial,
@@ -543,7 +550,10 @@ export class AdbRunner {
 
   async getAppDetails(serial: string, packageName: string): Promise<Record<string, string>> {
     if (!isValidPackageName(packageName)) return {};
-    const res = await this.runShell(serial, ['dumpsys', 'package', packageName], 15000);
+    const [res, pathRes] = await Promise.all([
+      this.runShell(serial, ['dumpsys', 'package', packageName], 15000),
+      this.runShell(serial, ['pm', 'path', packageName], 6000),
+    ]);
     const info: Record<string, string> = {};
     const verName = res.stdout.match(/versionName=([^\s]+)/);
     const verCode = res.stdout.match(/versionCode=(\d+)/);
@@ -552,6 +562,8 @@ export class AdbRunner {
     const uid = res.stdout.match(/userId=(\d+)/);
     const installer = res.stdout.match(/installerPackageName=([^\s]+)/);
     const codePath = res.stdout.match(/codePath=([^\s]+)/);
+    const firstInstall = res.stdout.match(/firstInstallTime=([^\r\n]+)/);
+    const lastUpdate = res.stdout.match(/lastUpdateTime=([^\r\n]+)/);
     if (verName) info.versionName = verName[1];
     if (verCode) info.versionCode = verCode[1];
     if (targetSdk) info.targetSdk = targetSdk[1];
@@ -559,7 +571,51 @@ export class AdbRunner {
     if (uid) info.uid = uid[1];
     if (installer) info.installer = installer[1];
     if (codePath) info.codePath = codePath[1];
+    if (firstInstall) info.firstInstallTime = firstInstall[1].trim();
+    if (lastUpdate) info.lastUpdateTime = lastUpdate[1].trim();
+
+    const apkPaths = pathRes.stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim().replace(/^package:/, ''))
+      .filter((p) => p.startsWith('/'));
+    if (apkPaths.length > 0) {
+      info.splitCount = String(Math.max(0, apkPaths.length - 1));
+      const statRes = await this.runShell(
+        serial,
+        ['stat', '-c', '%s', ...apkPaths.map((p) => quotePosixShellArg(p))],
+        6000,
+      );
+      if (statRes.exitCode === 0 && statRes.stdout.trim()) {
+        const totalSize = statRes.stdout
+          .split(/\r?\n/)
+          .map((n) => Number(n.trim()))
+          .filter((n) => Number.isFinite(n) && n > 0)
+          .reduce((acc, n) => acc + n, 0);
+        if (totalSize > 0) info.apkSizeBytes = String(totalSize);
+      }
+    }
     return info;
+  }
+
+  async openAppSettings(serial: string, packageName: string, userId = 0): Promise<ExecResult> {
+    if (!isValidPackageName(packageName)) {
+      return { exitCode: 1, stdout: '', stderr: 'Nome de pacote inválido.' };
+    }
+    const uid = Number.isInteger(userId) && userId >= 0 ? userId : 0;
+    return this.runShell(
+      serial,
+      [
+        'am',
+        'start',
+        '--user',
+        String(uid),
+        '-a',
+        'android.settings.APPLICATION_DETAILS_SETTINGS',
+        '-d',
+        `package:${packageName}`,
+      ],
+      10000,
+    );
   }
 
   async launchApp(serial: string, packageName: string, userId = 0): Promise<ExecResult> {
@@ -659,7 +715,17 @@ export class AdbRunner {
       }
     }
     return parsePsOutput(res.stdout)
-      .map((p) => (cpuByPid.has(p.pid) ? { ...p, cpuPercent: cpuByPid.get(p.pid) } : p))
+      .map((p) => {
+        const pkgBase = p.packageName.split(':')[0];
+        const ess = isEssentialPackage(pkgBase);
+        return {
+          ...p,
+          userId: parseUserIdFromPsUser(p.user),
+          isEssential: ess.essential,
+          essentialReason: ess.reason,
+          ...(cpuByPid.has(p.pid) ? { cpuPercent: cpuByPid.get(p.pid) } : {}),
+        };
+      })
       .sort((a, b) => b.rssKb - a.rssKb);
   }
 
@@ -696,8 +762,8 @@ export class AdbRunner {
     return parseStorageVolumesOutput(smRes.stdout, dfRes.stdout);
   }
 
-  async listFiles(serial: string, androidDir: string): Promise<AndroidFileEntry[]> {
-    const check = validateSafeAndroidPath(androidDir);
+  async listFiles(serial: string, androidDir: string, userId = 0): Promise<AndroidFileEntry[]> {
+    const check = validateSafeAndroidPath(androidDir, userId);
     if (!check.ok) {
       throw new Error(check.reason || 'Caminho inválido no dispositivo Android.');
     }
@@ -708,37 +774,271 @@ export class AdbRunner {
     return parseLsOutput(res.stdout, check.path);
   }
 
-  async mkdirAndroid(serial: string, androidDir: string): Promise<ExecResult> {
-    const check = validateSafeAndroidPath(androidDir);
+  async mkdirAndroid(serial: string, androidDir: string, userId = 0): Promise<ExecResult> {
+    const check = validateSafeAndroidPath(androidDir, userId);
     if (!check.ok) {
       return { exitCode: 1, stdout: '', stderr: check.reason || 'Caminho inválido.' };
     }
     return this.runShell(serial, ['mkdir', '-p', quotePosixShellArg(check.path)], 8000);
   }
 
-  async renameAndroid(serial: string, oldPath: string, newPath: string): Promise<ExecResult> {
-    const oldCheck = validateDestructiveAndroidPath(oldPath);
-    if (!oldCheck.ok) {
-      return { exitCode: 1, stdout: '', stderr: oldCheck.reason || 'Caminho de origem protegido ou inválido.' };
-    }
-    const newCheck = validateSafeAndroidPath(newPath);
-    if (!newCheck.ok) {
-      return { exitCode: 1, stdout: '', stderr: newCheck.reason || 'Caminho de destino inválido.' };
-    }
-    return this.runShell(serial, ['mv', quotePosixShellArg(oldCheck.path), quotePosixShellArg(newCheck.path)], 10000);
+  async existsAndroidPath(serial: string, remotePath: string, userId = 0): Promise<boolean> {
+    const check = validateSafeAndroidPath(remotePath, userId);
+    if (!check.ok) return false;
+    const res = await this.runShell(serial, ['test', '-e', quotePosixShellArg(check.path)], 5000);
+    return res.exitCode === 0;
   }
 
-  async copyAndroid(serial: string, srcPath: string, destPath: string): Promise<ExecResult> {
-    const srcCheck = validateSafeAndroidPath(srcPath);
-    const destCheck = validateSafeAndroidPath(destPath);
-    if (!srcCheck.ok || !destCheck.ok) {
-      return { exitCode: 1, stdout: '', stderr: srcCheck.reason || destCheck.reason || 'Caminho inválido.' };
+  async probeAndValidateRemotePath(
+    serial: string,
+    rawPath: string,
+    opts: { destructive: boolean; userId?: number; requireParentExists?: boolean },
+  ): Promise<
+    | {
+        ok: true;
+        safePath: string;
+        realParent: string;
+        realTarget: string | null;
+        exists: boolean;
+        isSymlink: boolean;
+        linkRaw: string;
+      }
+    | { ok: false; reason: string }
+  > {
+    const userId = opts.userId ?? 0;
+    const localCheck = opts.destructive
+      ? validateDestructiveAndroidPath(rawPath, userId)
+      : validateSafeAndroidPath(rawPath, userId);
+    if (!localCheck.ok) {
+      return { ok: false, reason: localCheck.reason || 'Caminho Android protegido ou inválido.' };
     }
-    return this.runShell(serial, ['cp', '-r', quotePosixShellArg(srcCheck.path), quotePosixShellArg(destCheck.path)], 25000);
+
+    const safeNormalized = localCheck.path;
+    const quoted = quotePosixShellArg(safeNormalized);
+
+    const probeScript = [
+      `T=${quoted}`,
+      'P=$(dirname -- "$T")',
+      'if [ -e "$P" ]; then echo "PARENT_EXISTS=1"; else echo "PARENT_EXISTS=0"; fi',
+      'if [ -e "$T" ]; then echo "EXISTS=1"; else echo "EXISTS=0"; fi',
+      'if [ -L "$T" ]; then echo "IS_SYMLINK=1"; else echo "IS_SYMLINK=0"; fi',
+      'R_P=$(readlink -f -- "$P" 2>/dev/null || realpath -- "$P" 2>/dev/null || true)',
+      'R_T=$(readlink -f -- "$T" 2>/dev/null || realpath -- "$T" 2>/dev/null || true)',
+      'R_L=$(readlink -- "$T" 2>/dev/null || true)',
+      'echo "REAL_PARENT=$R_P"',
+      'echo "REAL_TARGET=$R_T"',
+      'echo "LINK_RAW=$R_L"',
+      'echo "PROBE_OK=1"',
+    ].join('; ');
+
+    const probe = await this.runShell(serial, ['sh', '-c', quotePosixShellArg(probeScript)], 8000);
+    if (probe.timedOut) {
+      return {
+        ok: false,
+        reason: 'Operação bloqueada: timeout ao validar caminho efetivo no dispositivo Android.',
+      };
+    }
+    if (probe.exitCode !== 0 || !probe.stdout.trim()) {
+      return {
+        ok: false,
+        reason: `Operação bloqueada: falha ao inspecionar caminho efetivo (${probe.stderr || 'sem resposta válida'}).`,
+      };
+    }
+
+    const kv: Record<string, string> = {};
+    for (const line of probe.stdout.split(/\r?\n/)) {
+      const idx = line.indexOf('=');
+      if (idx > 0) {
+        kv[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+      }
+    }
+
+    if (kv.PROBE_OK !== '1' || !kv.REAL_PARENT) {
+      return {
+        ok: false,
+        reason: 'Operação bloqueada: resolução do diretório pai efetivo retornou dados insuficientes.',
+      };
+    }
+
+    if (opts.requireParentExists !== false && kv.PARENT_EXISTS !== '1') {
+      return {
+        ok: false,
+        reason: 'Operação bloqueada: diretório pai inexistente ou inacessível no dispositivo.',
+      };
+    }
+
+    const realParentCheck = validateSafeAndroidPath(kv.REAL_PARENT, userId);
+    if (!realParentCheck.ok) {
+      return {
+        ok: false,
+        reason: `Operação bloqueada: diretório pai efetivo inválido (${kv.REAL_PARENT}).`,
+      };
+    }
+
+    // Validate intermediate ancestors up to realParent
+    const effectiveFromParent = path.posix.join(realParentCheck.path, path.posix.basename(safeNormalized));
+    const validator = opts.destructive ? validateDestructiveAndroidPath : validateSafeAndroidPath;
+    const parentEffectiveCheck = validator(effectiveFromParent, userId);
+    if (!parentEffectiveCheck.ok) {
+      return {
+        ok: false,
+        reason: `Operação bloqueada: o caminho pai resolve para destino protegido (${effectiveFromParent}).`,
+      };
+    }
+
+    const exists = kv.EXISTS === '1';
+    const isSymlink = kv.IS_SYMLINK === '1';
+
+    if (isSymlink) {
+      if (!kv.LINK_RAW) {
+        return {
+          ok: false,
+          reason: 'Operação bloqueada: não foi possível resolver o destino do link simbólico.',
+        };
+      }
+      const resolvedRawLink = kv.LINK_RAW.startsWith('/')
+        ? kv.LINK_RAW
+        : path.posix.resolve(realParentCheck.path, kv.LINK_RAW);
+      const linkCheck = validator(resolvedRawLink, userId);
+      if (!linkCheck.ok) {
+        return {
+          ok: false,
+          reason: `Operação bloqueada: link simbólico aponta para caminho protegido (${kv.LINK_RAW}).`,
+        };
+      }
+    }
+
+    if (exists && !kv.REAL_TARGET) {
+      return {
+        ok: false,
+        reason: 'Operação bloqueada: caminho existente não retornou destino real após resolução.',
+      };
+    }
+
+    if (kv.REAL_TARGET) {
+      const targetCheck = validator(kv.REAL_TARGET, userId);
+      if (!targetCheck.ok) {
+        return {
+          ok: false,
+          reason: `Operação bloqueada: o destino efetivo resolve para caminho protegido (${kv.REAL_TARGET}).`,
+        };
+      }
+    }
+
+    return {
+      ok: true,
+      safePath: safeNormalized,
+      realParent: realParentCheck.path,
+      realTarget: kv.REAL_TARGET || null,
+      exists,
+      isSymlink,
+      linkRaw: kv.LINK_RAW || '',
+    };
   }
 
-  async getFileChecksum(serial: string, remotePath: string): Promise<{ md5: string | null; sha256: string | null }> {
-    const check = validateSafeAndroidPath(remotePath);
+  async renameAndroid(
+    serial: string,
+    oldPath: string,
+    newPath: string,
+    opts?: { overwrite?: boolean; userId?: number },
+  ): Promise<ExecResult> {
+    const userId = opts?.userId ?? 0;
+    const oldProbe = await this.probeAndValidateRemotePath(serial, oldPath, { destructive: true, userId });
+    if (!oldProbe.ok) {
+      return { exitCode: 1, stdout: '', stderr: oldProbe.reason };
+    }
+    const newProbe = await this.probeAndValidateRemotePath(serial, newPath, { destructive: true, userId });
+    if (!newProbe.ok) {
+      return { exitCode: 1, stdout: '', stderr: newProbe.reason };
+    }
+    if ((newProbe.exists || newProbe.isSymlink) && !opts?.overwrite) {
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Destino já existe no dispositivo. Confirme a sobrescrita antes de mover ou renomear.',
+      };
+    }
+    if (newProbe.isSymlink) {
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Operação bloqueada: não é permitido sobrescrever diretamente um link simbólico.',
+      };
+    }
+
+    const oldQ = quotePosixShellArg(oldProbe.safePath);
+    const newQ = quotePosixShellArg(newProbe.safePath);
+    const expOldParentQ = quotePosixShellArg(oldProbe.realParent);
+    const expNewParentQ = quotePosixShellArg(newProbe.realParent);
+    const overwriteGuard = opts?.overwrite ? '' : 'if [ -e "$D" ] || [ -L "$D" ]; then echo "COLLISION" >&2; exit 43; fi; ';
+
+    const guardedMv = [
+      `S=${oldQ}`,
+      `D=${newQ}`,
+      'SP=$(dirname -- "$S")',
+      'DP=$(dirname -- "$D")',
+      'RSP=$(readlink -f -- "$SP" 2>/dev/null || realpath -- "$SP" 2>/dev/null || true)',
+      'RDP=$(readlink -f -- "$DP" 2>/dev/null || realpath -- "$DP" 2>/dev/null || true)',
+      `if [ "$RSP" != ${expOldParentQ} ] || [ "$RDP" != ${expNewParentQ} ]; then echo "RACE_DETECTED" >&2; exit 42; fi`,
+      `${overwriteGuard}mv -- "$S" "$D"`,
+    ].join('; ');
+
+    return this.runShell(serial, ['sh', '-c', quotePosixShellArg(guardedMv)], 10000);
+  }
+
+  async copyAndroid(
+    serial: string,
+    srcPath: string,
+    destPath: string,
+    opts?: { overwrite?: boolean; userId?: number },
+  ): Promise<ExecResult> {
+    const userId = opts?.userId ?? 0;
+    const srcProbe = await this.probeAndValidateRemotePath(serial, srcPath, { destructive: false, userId });
+    if (!srcProbe.ok) {
+      return { exitCode: 1, stdout: '', stderr: srcProbe.reason };
+    }
+    const destProbe = await this.probeAndValidateRemotePath(serial, destPath, { destructive: true, userId });
+    if (!destProbe.ok) {
+      return { exitCode: 1, stdout: '', stderr: destProbe.reason };
+    }
+    if ((destProbe.exists || destProbe.isSymlink) && !opts?.overwrite) {
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Destino já existe no dispositivo. Confirme a sobrescrita antes de copiar.',
+      };
+    }
+    if (destProbe.isSymlink) {
+      return {
+        ok: false,
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Operação bloqueada: não é permitido copiar sobrescrevendo um link simbólico.',
+      } as ExecResult;
+    }
+
+    const srcQ = quotePosixShellArg(srcProbe.safePath);
+    const destQ = quotePosixShellArg(destProbe.safePath);
+    const expSrcParentQ = quotePosixShellArg(srcProbe.realParent);
+    const expDestParentQ = quotePosixShellArg(destProbe.realParent);
+    const overwriteGuard = opts?.overwrite ? '' : 'if [ -e "$D" ] || [ -L "$D" ]; then echo "COLLISION" >&2; exit 43; fi; ';
+
+    const guardedCp = [
+      `S=${srcQ}`,
+      `D=${destQ}`,
+      'SP=$(dirname -- "$S")',
+      'DP=$(dirname -- "$D")',
+      'RSP=$(readlink -f -- "$SP" 2>/dev/null || realpath -- "$SP" 2>/dev/null || true)',
+      'RDP=$(readlink -f -- "$DP" 2>/dev/null || realpath -- "$DP" 2>/dev/null || true)',
+      `if [ "$RSP" != ${expSrcParentQ} ] || [ "$RDP" != ${expDestParentQ} ]; then echo "RACE_DETECTED" >&2; exit 42; fi`,
+      `${overwriteGuard}cp -r -- "$S" "$D"`,
+    ].join('; ');
+
+    return this.runShell(serial, ['sh', '-c', quotePosixShellArg(guardedCp)], 25000);
+  }
+
+  async getFileChecksum(serial: string, remotePath: string, userId = 0): Promise<{ md5: string | null; sha256: string | null }> {
+    const check = validateSafeAndroidPath(remotePath, userId);
     if (!check.ok) {
       throw new Error(check.reason || 'Caminho inválido.');
     }
@@ -759,8 +1059,9 @@ export class AdbRunner {
     serial: string,
     remotePath: string,
     maxBytes = 65536,
+    userId = 0,
   ): Promise<{ content: string; truncated: boolean }> {
-    const check = validateSafeAndroidPath(remotePath);
+    const check = validateSafeAndroidPath(remotePath, userId);
     if (!check.ok) {
       throw new Error(check.reason || 'Caminho inválido.');
     }
@@ -779,80 +1080,32 @@ export class AdbRunner {
     return { content, truncated };
   }
 
-  async deleteAndroidPath(serial: string, targetPath: string): Promise<ExecResult> {
-    const check = validateDestructiveAndroidPath(targetPath);
-    if (!check.ok) {
-      return { exitCode: 1, stdout: '', stderr: check.reason || 'Caminho protegido contra exclusão.' };
+  async deleteAndroidPath(serial: string, targetPath: string, userId = 0): Promise<ExecResult> {
+    const probed = await this.probeAndValidateRemotePath(serial, targetPath, { destructive: true, userId });
+    if (!probed.ok) {
+      return { exitCode: 1, stdout: '', stderr: probed.reason };
     }
-    const safeNormalized = check.path;
-    const quoted = quotePosixShellArg(safeNormalized);
 
-    // Resolve symlinks & effective target on device before destructive rm -rf
-    const probeScript = [
-      `T=${quoted}`,
-      'if [ -L "$T" ]; then echo "IS_SYMLINK=1"; fi',
+    const quotedTarget = quotePosixShellArg(probed.safePath);
+    const expParentQ = quotePosixShellArg(probed.realParent);
+    const symlinkGuard = probed.isSymlink
+      ? `if [ ! -L "$T" ]; then echo "RACE_DETECTED" >&2; exit 42; fi; L_NOW=$(readlink -- "$T" 2>/dev/null || true); if [ "$L_NOW" != ${quotePosixShellArg(probed.linkRaw)} ]; then echo "RACE_DETECTED" >&2; exit 42; fi`
+      : 'if [ -L "$T" ]; then echo "RACE_DETECTED" >&2; exit 42; fi';
+
+    const guardedRm = [
+      `T=${quotedTarget}`,
       'P=$(dirname -- "$T")',
-      'R_P=$(readlink -f -- "$P" 2>/dev/null || realpath -- "$P" 2>/dev/null || true)',
-      'R_T=$(readlink -f -- "$T" 2>/dev/null || realpath -- "$T" 2>/dev/null || true)',
-      'R_L=$(readlink -- "$T" 2>/dev/null || true)',
-      'echo "REAL_PARENT=$R_P"',
-      'echo "REAL_TARGET=$R_T"',
-      'echo "LINK_RAW=$R_L"',
+      'R_P_NOW=$(readlink -f -- "$P" 2>/dev/null || realpath -- "$P" 2>/dev/null || true)',
+      `if [ "$R_P_NOW" != ${expParentQ} ]; then echo "RACE_DETECTED" >&2; exit 42; fi`,
+      symlinkGuard,
+      'rm -rf -- "$T"',
     ].join('; ');
 
-    const probe = await this.runShell(serial, ['sh', '-c', quotePosixShellArg(probeScript)], 8000);
-    if (probe.stdout.includes('REAL_PARENT=') || probe.stdout.includes('REAL_TARGET=')) {
-      const kv: Record<string, string> = {};
-      for (const line of probe.stdout.split(/\r?\n/)) {
-        const idx = line.indexOf('=');
-        if (idx > 0) {
-          kv[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
-        }
-      }
-
-      if (kv.REAL_PARENT) {
-        const effectiveFromParent = path.posix.join(kv.REAL_PARENT, path.posix.basename(safeNormalized));
-        const parentCheck = validateDestructiveAndroidPath(effectiveFromParent);
-        if (!parentCheck.ok) {
-          return {
-            exitCode: 1,
-            stdout: '',
-            stderr: `Exclusão bloqueada: o caminho pai resolve para destino protegido (${effectiveFromParent}).`,
-          };
-        }
-      }
-
-      if (kv.REAL_TARGET) {
-        const targetCheck = validateDestructiveAndroidPath(kv.REAL_TARGET);
-        if (!targetCheck.ok) {
-          return {
-            exitCode: 1,
-            stdout: '',
-            stderr: `Exclusão bloqueada: o destino efetivo resolve para caminho protegido (${kv.REAL_TARGET}).`,
-          };
-        }
-      }
-
-      if (kv.IS_SYMLINK === '1' && kv.LINK_RAW) {
-        const resolvedRawLink = kv.LINK_RAW.startsWith('/')
-          ? kv.LINK_RAW
-          : path.posix.resolve(path.posix.dirname(safeNormalized), kv.LINK_RAW);
-        const linkCheck = validateDestructiveAndroidPath(resolvedRawLink);
-        if (!linkCheck.ok) {
-          return {
-            exitCode: 1,
-            stdout: '',
-            stderr: `Exclusão bloqueada: link simbólico aponta para caminho protegido (${kv.LINK_RAW}).`,
-          };
-        }
-      }
-    }
-
-    return this.runShell(serial, ['rm', '-rf', quoted], 15000);
+    return this.runShell(serial, ['sh', '-c', quotePosixShellArg(guardedRm)], 15000);
   }
 
-  async pullFile(serial: string, androidPath: string, localDestPath: string): Promise<ExecResult> {
-    const check = validateSafeAndroidPath(androidPath);
+  async pullFile(serial: string, androidPath: string, localDestPath: string, userId = 0): Promise<ExecResult> {
+    const check = validateSafeAndroidPath(androidPath, userId);
     if (!check.ok) {
       return { exitCode: 1, stdout: '', stderr: check.reason || 'Caminho remoto inválido.' };
     }
@@ -860,19 +1113,46 @@ export class AdbRunner {
     return this.runDeviceAdb(serial, ['pull', check.path, localDestPath], 120000);
   }
 
-  async pushFile(serial: string, localSrcPath: string, androidDestPath: string): Promise<ExecResult> {
-    const check = validateSafeAndroidPath(androidDestPath);
-    if (!check.ok) {
-      return { exitCode: 1, stdout: '', stderr: check.reason || 'Caminho de destino inválido no Android.' };
+  async pushFile(
+    serial: string,
+    localSrcPath: string,
+    androidDestPath: string,
+    opts?: { overwrite?: boolean; userId?: number },
+  ): Promise<ExecResult> {
+    const userId = opts?.userId ?? 0;
+    const destProbe = await this.probeAndValidateRemotePath(serial, androidDestPath, { destructive: true, userId });
+    if (!destProbe.ok) {
+      return { exitCode: 1, stdout: '', stderr: destProbe.reason };
     }
-    return this.runDeviceAdb(serial, ['push', localSrcPath, check.path], 120000);
+    if ((destProbe.exists || destProbe.isSymlink) && !opts?.overwrite) {
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Arquivo de destino já existe no dispositivo. Confirme a sobrescrita.',
+      };
+    }
+    if (destProbe.isSymlink) {
+      return {
+        exitCode: 1,
+        stdout: '',
+        stderr: 'Operação bloqueada: não é permitido enviar arquivo sobrescrevendo link simbólico.',
+      };
+    }
+    return this.runDeviceAdb(serial, ['push', localSrcPath, destProbe.safePath], 120000);
   }
 
-  async analyzeStorage(serial: string, basePath = '/sdcard', minLargeMb = 25): Promise<StorageAnalysisResult> {
-    const check = validateSafeAndroidPath(basePath);
-    const scanRoot = check.ok ? check.path : '/sdcard';
+  async analyzeStorage(
+    serial: string,
+    basePath = '/sdcard',
+    minLargeMb = 25,
+    userId = 0,
+    minAgeDays = 90,
+  ): Promise<StorageAnalysisResult> {
+    const check = validateSafeAndroidPath(basePath, userId);
+    const scanRoot = check.ok ? check.path : getUserStorageBase(userId);
     const quotedRoot = quotePosixShellArg(scanRoot);
     const minBytes = Math.max(1, minLargeMb) * 1024 * 1024;
+    const ageCutoffMs = Date.now() - Math.max(1, minAgeDays) * 24 * 3600 * 1000;
     const limitations: string[] = [];
 
     // Directory usage top-level
@@ -901,6 +1181,8 @@ export class AdbRunner {
     );
 
     const largeFiles: LargeFileItem[] = [];
+    const oldFiles: LargeFileItem[] = [];
+    const categoryTotals = new Map<string, { count: number; totalBytes: number }>();
     const bySizeAndName = new Map<string, Array<{ path: string; name: string; sizeBytes: number; modifiedAt: string }>>();
     let totalScannedFiles = 0;
 
@@ -917,11 +1199,22 @@ export class AdbRunner {
 
         totalScannedFiles++;
         const name = path.posix.basename(filePath);
-        const modifiedAt = !Number.isNaN(mtimeSec) ? new Date(mtimeSec * 1000).toISOString() : '';
+        const mtimeMs = !Number.isNaN(mtimeSec) && mtimeSec > 0 ? mtimeSec * 1000 : 0;
+        const modifiedAt = mtimeMs > 0 ? new Date(mtimeMs).toISOString() : '';
         const ext = path.posix.extname(name).toLowerCase();
+
+        const cat = categorizeFileExtension(ext);
+        const prevCat = categoryTotals.get(cat) || { count: 0, totalBytes: 0 };
+        prevCat.count += 1;
+        prevCat.totalBytes += sizeBytes;
+        categoryTotals.set(cat, prevCat);
 
         if (sizeBytes >= minBytes) {
           largeFiles.push({ path: filePath, name, sizeBytes, modifiedAt, extension: ext });
+        }
+
+        if (mtimeMs > 0 && mtimeMs < ageCutoffMs && sizeBytes >= 128 * 1024) {
+          oldFiles.push({ path: filePath, name, sizeBytes, modifiedAt, extension: ext });
         }
 
         if (sizeBytes >= 64 * 1024) {
@@ -936,44 +1229,61 @@ export class AdbRunner {
     }
 
     largeFiles.sort((a, b) => b.sizeBytes - a.sizeBytes);
+    oldFiles.sort((a, b) => b.sizeBytes - a.sizeBytes);
 
+    const categoryBreakdown: StorageCategorySummary[] = Array.from(categoryTotals.entries())
+      .map(([category, v]) => ({ category, count: v.count, totalBytes: v.totalBytes }))
+      .sort((a, b) => b.totalBytes - a.totalBytes);
+
+    // Verify candidate duplicate groups via SHA-256 first, falling back to MD5 if unavailable
+    const candidateGroups = Array.from(bySizeAndName.entries()).filter(([, items]) => items.length >= 2);
+    const MAX_HASHED_GROUPS = 40;
+    const duplicatesTruncated = candidateGroups.length > MAX_HASHED_GROUPS;
+    let duplicatesHashedWith: StorageAnalysisResult['duplicatesHashedWith'] = 'size_name';
     const duplicateGroups: DuplicateGroup[] = [];
-    for (const [sig, items] of bySizeAndName.entries()) {
-      if (items.length < 2) continue;
-      if (duplicateGroups.length < 40) {
-        const verifiedByHash = new Map<string, typeof items>();
-        for (const item of items.slice(0, 8)) {
-          const hashRes = await this.runShell(serial, ['md5sum', quotePosixShellArg(item.path)], 8000);
-          const hash = hashRes.stdout.trim().split(/\s+/)[0];
-          if (hash && /^[a-f0-9]{32}$/i.test(hash)) {
-            const arr = verifiedByHash.get(hash) || [];
-            arr.push(item);
-            verifiedByHash.set(hash, arr);
+
+    for (const [, items] of candidateGroups.slice(0, MAX_HASHED_GROUPS)) {
+      const verifiedByHash = new Map<string, typeof items>();
+      for (const item of items.slice(0, 8)) {
+        const quotedItem = quotePosixShellArg(item.path);
+        const shaRes = await this.runShell(serial, ['sha256sum', quotedItem], 8000);
+        const shaToken = shaRes.stdout.trim().split(/\s+/)[0];
+        let hash: string | null = null;
+        if (shaToken && /^[a-f0-9]{64}$/i.test(shaToken)) {
+          hash = shaToken;
+          duplicatesHashedWith = 'sha256';
+        } else {
+          const md5Res = await this.runShell(serial, ['md5sum', quotedItem], 8000);
+          const md5Token = md5Res.stdout.trim().split(/\s+/)[0];
+          if (md5Token && /^[a-f0-9]{32}$/i.test(md5Token)) {
+            hash = md5Token;
+            if (duplicatesHashedWith !== 'sha256') duplicatesHashedWith = 'md5';
           }
         }
-        for (const [hash, group] of verifiedByHash.entries()) {
-          if (group.length >= 2) {
-            duplicateGroups.push({
-              signature: hash,
-              sizeBytes: group[0].sizeBytes,
-              totalWastedBytes: group[0].sizeBytes * (group.length - 1),
-              files: group.map((g) => ({ path: g.path, name: g.name, modifiedAt: g.modifiedAt })),
-            });
-          }
+        if (hash) {
+          const arr = verifiedByHash.get(hash) || [];
+          arr.push(item);
+          verifiedByHash.set(hash, arr);
         }
-      } else {
-        duplicateGroups.push({
-          signature: sig,
-          sizeBytes: items[0].sizeBytes,
-          totalWastedBytes: items[0].sizeBytes * (items.length - 1),
-          files: items.map((g) => ({ path: g.path, name: g.name, modifiedAt: g.modifiedAt })),
-        });
+      }
+      for (const [hash, group] of verifiedByHash.entries()) {
+        if (group.length >= 2) {
+          duplicateGroups.push({
+            signature: hash,
+            sizeBytes: group[0].sizeBytes,
+            totalWastedBytes: group[0].sizeBytes * (group.length - 1),
+            files: group.map((g) => ({ path: g.path, name: g.name, modifiedAt: g.modifiedAt })),
+          });
+        }
       }
     }
 
     duplicateGroups.sort((a, b) => b.totalWastedBytes - a.totalWastedBytes);
 
-    if (scanRoot === '/sdcard') {
+    if (duplicatesTruncated) {
+      limitations.push(`Verificação por hash aplicada aos primeiros ${MAX_HASHED_GROUPS} grupos candidatos de duplicidade (${candidateGroups.length} encontrados no total).`);
+    }
+    if (scanRoot === '/sdcard' || scanRoot.startsWith('/storage/emulated/')) {
       limitations.push('Pastas internas /data/data requerem root; a análise abrange o armazenamento compartilhado acessível ao ADB.');
     }
 
@@ -982,14 +1292,20 @@ export class AdbRunner {
       totalScannedFiles,
       directories,
       largeFiles: largeFiles.slice(0, 200),
+      oldFiles: oldFiles.slice(0, 150),
+      categoryBreakdown,
       duplicateGroups: duplicateGroups.slice(0, 100),
+      duplicatesHashedWith,
+      duplicatesTruncated,
       limitations,
     };
   }
 
-  async scanCleanableItems(serial: string): Promise<CleanableCategory[]> {
+  async scanCleanableItems(serial: string, userId = 0): Promise<CleanableCategory[]> {
     const categories: CleanableCategory[] = [];
     const MAX_TRACKED_PATHS = 5000;
+    const base = getUserStorageBase(userId);
+    const quotedBase = quotePosixShellArg(base);
 
     const scanFolder = async (
       id: string,
@@ -998,6 +1314,7 @@ export class AdbRunner {
       findArgs: string[],
       type: CleanableCategory['type'],
       pathOrScope: string,
+      note?: string,
     ) => {
       const res = await this.runShell(serial, findArgs, 15000);
       const lines = res.stdout
@@ -1027,6 +1344,7 @@ export class AdbRunner {
         estimatedBytes: totalBytes,
         itemCount: lines.length,
         type,
+        ...(note ? { note } : {}),
         samplePaths: allPaths.slice(0, 30),
         allPaths,
         truncated: lines.length > MAX_TRACKED_PATHS,
@@ -1038,25 +1356,34 @@ export class AdbRunner {
         'thumbnails',
         'Miniaturas em Cache (.thumbnails)',
         'Arquivos de miniaturas gerados pela galeria que podem ser recriados automaticamente',
-        ['find', '/sdcard/DCIM/.thumbnails', '/sdcard/Pictures/.thumbnails', '-type', 'f', '-exec', 'stat', '-c', '%s|%n', '{}', '+'],
+        ['find', quotePosixShellArg(`${base}/DCIM/.thumbnails`), quotePosixShellArg(`${base}/Pictures/.thumbnails`), '-type', 'f', '-exec', 'stat', '-c', '%s|%n', '{}', '+'],
         'thumbnails',
-        '/sdcard/DCIM/.thumbnails',
+        `${base}/DCIM/.thumbnails`,
       ),
       scanFolder(
         'temp_logs',
         'Arquivos Temporários e Logs (.tmp, .log, .bak)',
         'Arquivos temporários residuais no armazenamento compartilhado',
-        ['find', '/sdcard', '-maxdepth', '4', '-type', 'f', '(', '-name', '*.tmp', '-o', '-name', '*.log', '-o', '-name', '*.bak', ')', '-exec', 'stat', '-c', '%s|%n', '{}', '+'],
+        ['find', quotedBase, '-maxdepth', '4', '-type', 'f', '(', '-name', '*.tmp', '-o', '-name', '*.log', '-o', '-name', '*.bak', ')', '-exec', 'stat', '-c', '%s|%n', '{}', '+'],
         'temp',
-        '/sdcard/**/*.tmp|log|bak',
+        `${base}/**/*.tmp|log|bak`,
+      ),
+      scanFolder(
+        'apk_leftovers',
+        'Instaladores .apk Abandonados',
+        'Pacotes instaladores (.apk) armazenados em Downloads ou pastas compartilhadas que ocupam espaço após instalação',
+        ['find', quotedBase, '-maxdepth', '4', '-type', 'f', '-name', '*.apk', '-exec', 'stat', '-c', '%s|%n', '{}', '+'],
+        'apk',
+        `${base}/**/*.apk`,
+        'Verifique a lista antes de confirmar caso mantenha instaladores offline intencionalmente.',
       ),
       scanFolder(
         'empty_dirs',
         'Pastas Vazias Residuais',
-        'Diretórios vazios deixados por aplicativos desinstalados em /sdcard',
-        ['find', '/sdcard', '-maxdepth', '3', '-type', 'd', '-empty'],
+        'Diretórios vazios deixados por aplicativos desinstalados no armazenamento compartilhado',
+        ['find', quotedBase, '-maxdepth', '3', '-type', 'd', '-empty'],
         'empty_dirs',
-        '/sdcard (diretórios vazios)',
+        `${base} (diretórios vazios)`,
       ),
     ]);
 
@@ -1086,6 +1413,9 @@ export class AdbRunner {
       transAnim,
       animDur,
       screenOff,
+      brightness,
+      brightnessMode,
+      rotation,
       stayOn,
       showTouches,
       pointerLoc,
@@ -1102,6 +1432,9 @@ export class AdbRunner {
       this.runShell(serial, ['settings', 'get', 'global', 'transition_animation_scale']),
       this.runShell(serial, ['settings', 'get', 'global', 'animator_duration_scale']),
       this.runShell(serial, ['settings', 'get', 'system', 'screen_off_timeout']),
+      this.runShell(serial, ['settings', 'get', 'system', 'screen_brightness']),
+      this.runShell(serial, ['settings', 'get', 'system', 'screen_brightness_mode']),
+      this.runShell(serial, ['settings', 'get', 'system', 'accelerometer_rotation']),
       this.runShell(serial, ['settings', 'get', 'global', 'stay_on_while_plugged_in']),
       this.runShell(serial, ['settings', 'get', 'system', 'show_touches']),
       this.runShell(serial, ['settings', 'get', 'system', 'pointer_location']),
@@ -1130,6 +1463,9 @@ export class AdbRunner {
       transitionAnimationScale: clean(transAnim),
       animatorDurationScale: clean(animDur),
       screenOffTimeoutMs: clean(screenOff),
+      screenBrightness: clean(brightness),
+      screenBrightnessMode: clean(brightnessMode),
+      accelerometerRotation: clean(rotation),
       stayOnWhilePluggedIn: clean(stayOn),
       showTouches: clean(showTouches),
       pointerLocation: clean(pointerLoc),
@@ -1144,6 +1480,11 @@ export class AdbRunner {
       usbConfiguration: clean(usbConfig),
       adbWifiEnabled: clean(adbWifi),
     };
+  }
+
+  async sendPowerKeyEvent(serial: string, action: 'power' | 'wakeup' | 'sleep'): Promise<ExecResult> {
+    const keycode = action === 'wakeup' ? '224' : action === 'sleep' ? '223' : '26';
+    return this.runShell(serial, ['input', 'keyevent', keycode], 8000);
   }
 
   async getDiagnostics(serial: string): Promise<DiagnosticReport> {
@@ -1336,6 +1677,9 @@ export class AdbRunner {
         'transition_animation_scale',
         'animator_duration_scale',
         'screen_off_timeout',
+        'screen_brightness',
+        'screen_brightness_mode',
+        'accelerometer_rotation',
         'stay_on_while_plugged_in',
         'show_touches',
         'pointer_location',
@@ -1364,11 +1708,92 @@ export class AdbRunner {
     return { applied, failed };
   }
 
+  writeBackupManifest(
+    exportDir: string,
+    backupId: string,
+    manifest: {
+      deviceSerial?: string;
+      deviceModel?: string;
+      userId?: number;
+      sha256?: string;
+      packages?: string[];
+      notes?: string;
+    },
+  ): void {
+    const manifestsDir = path.resolve(exportDir, 'backups', '.manifests');
+    fs.mkdirSync(manifestsDir, { recursive: true });
+    const safeId = path.basename(backupId).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const target = path.resolve(manifestsDir, `${safeId}.json`);
+    if (!target.startsWith(manifestsDir + path.sep)) return;
+    fs.writeFileSync(target, JSON.stringify(manifest, null, 2), 'utf-8');
+  }
+
+  computeFileSha256(filePath: string): string | undefined {
+    try {
+      const hash = crypto.createHash('sha256');
+      hash.update(fs.readFileSync(filePath));
+      return hash.digest('hex');
+    } catch {
+      return undefined;
+    }
+  }
+
+  listExportedApks(exportDir: string): ExportedApkEntry[] {
+    const apksDir = path.resolve(exportDir, 'apks');
+    if (!fs.existsSync(apksDir)) return [];
+    const results: ExportedApkEntry[] = [];
+    for (const entry of fs.readdirSync(apksDir, { withFileTypes: true })) {
+      if (!entry.isDirectory() || !isValidPackageName(entry.name)) continue;
+      const pkgDir = path.join(apksDir, entry.name);
+      const files = fs
+        .readdirSync(pkgDir, { withFileTypes: true })
+        .filter((f) => f.isFile() && f.name.toLowerCase().endsWith('.apk'))
+        .map((f) => f.name)
+        .sort((a, b) => (a === 'base.apk' ? -1 : b === 'base.apk' ? 1 : a.localeCompare(b)));
+      if (files.length === 0) continue;
+      let totalBytes = 0;
+      let latestMtime = 0;
+      for (const fileName of files) {
+        const st = fs.statSync(path.join(pkgDir, fileName));
+        totalBytes += st.size;
+        if (st.mtimeMs > latestMtime) latestMtime = st.mtimeMs;
+      }
+      results.push({
+        packageName: entry.name,
+        files,
+        totalBytes,
+        updatedAt: new Date(latestMtime || Date.now()).toISOString(),
+      });
+    }
+    return results.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
   listLocalBackups(exportDir: string): BackupArchiveInfo[] {
     const backupsDir = path.resolve(exportDir, 'backups');
     if (!fs.existsSync(backupsDir)) return [];
+    const manifestsDir = path.resolve(backupsDir, '.manifests');
     const results: BackupArchiveInfo[] = [];
+
+    const apksRoot = path.resolve(exportDir, 'apks');
+    if (fs.existsSync(apksRoot)) {
+      const exported = this.listExportedApks(exportDir);
+      if (exported.length > 0) {
+        results.push({
+          id: 'exported-apks-library',
+          name: `Biblioteca de APKs Exportados (${exported.length} pacote(s))`,
+          kind: 'apk_bundle',
+          path: apksRoot,
+          sizeBytes: exported.reduce((sum, e) => sum + e.totalBytes, 0),
+          isDirectory: true,
+          createdAt: exported[0].updatedAt,
+          packages: exported.map((e) => e.packageName),
+          notes: 'Pasta gerada via Exportar APK / Bundle de APKs; permite reinstalação direta.',
+        });
+      }
+    }
+
     for (const entry of fs.readdirSync(backupsDir, { withFileTypes: true })) {
+      if (entry.name === '.manifests') continue;
       const fullPath = path.join(backupsDir, entry.name);
       const stat = fs.statSync(fullPath);
       let kind: BackupArchiveInfo['kind'] = 'media_snapshot';
@@ -1390,6 +1815,23 @@ export class AdbRunner {
         sizeBytes = calcDir(fullPath);
       }
 
+      let meta: {
+        deviceSerial?: string;
+        deviceModel?: string;
+        userId?: number;
+        sha256?: string;
+        packages?: string[];
+        notes?: string;
+      } = {};
+      const manifestPath = path.join(manifestsDir, `${entry.name}.json`);
+      if (fs.existsSync(manifestPath)) {
+        try {
+          meta = JSON.parse(fs.readFileSync(manifestPath, 'utf-8')) as typeof meta;
+        } catch {
+          // ignore malformed manifest
+        }
+      }
+
       results.push({
         id: entry.name,
         name: entry.name,
@@ -1398,6 +1840,7 @@ export class AdbRunner {
         sizeBytes,
         isDirectory: entry.isDirectory(),
         createdAt: stat.mtime.toISOString(),
+        ...meta,
       });
     }
     return results.sort((a, b) => b.createdAt.localeCompare(a.createdAt));

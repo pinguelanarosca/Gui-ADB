@@ -11,7 +11,7 @@ import {
   UserCheck,
   Users,
 } from 'lucide-react';
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { api } from '../api/client';
 import { AndroidUser, DeviceCapabilities, InstalledApp } from '../types/adb';
 
@@ -35,6 +35,9 @@ export const UsersView: React.FC<UsersViewProps> = ({
   const [maxUsers, setMaxUsers] = useState<number | null>(null);
   const [userApps, setUserApps] = useState<InstalledApp[]>([]);
   const [inspectingUserId, setInspectingUserId] = useState<number>(selectedUserId);
+  const [compareUserId, setCompareUserId] = useState<number | null>(null);
+  const [compareApps, setCompareApps] = useState<InstalledApp[]>([]);
+  const [appsNotice, setAppsNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyUserId, setBusyUserId] = useState<number | null>(null);
   const [newName, setNewName] = useState('');
@@ -57,9 +60,56 @@ export const UsersView: React.FC<UsersViewProps> = ({
   const loadAppsForUser = async (uid: number) => {
     if (!serial) return;
     setInspectingUserId(uid);
-    const res = await api.listApps(serial, uid);
-    setUserApps(res.apps.filter((a) => a.installedForUser));
+    setAppsNotice(null);
+    try {
+      const res = await api.listApps(serial, uid);
+      const installed = res.apps.filter((a) => a.installedForUser);
+      setUserApps(installed);
+      if (installed.length === 0) {
+        setAppsNotice(
+          `Nenhum pacote retornado para o Usuário ID ${uid}. Perfis parados, restritos ou Espaço Privado bloqueado podem exigir desbloqueio/inicialização no aparelho.`,
+        );
+      }
+    } catch (err) {
+      setUserApps([]);
+      setAppsNotice(
+        err instanceof Error
+          ? err.message
+          : `Permissão negada ou perfil ID ${uid} indisponível para listagem via ADB.`,
+      );
+    }
   };
+
+  const loadComparisonApps = async (uid: number | null) => {
+    setCompareUserId(uid);
+    if (!serial || uid === null) {
+      setCompareApps([]);
+      return;
+    }
+    try {
+      const res = await api.listApps(serial, uid);
+      setCompareApps(res.apps.filter((a) => a.installedForUser));
+    } catch {
+      setCompareApps([]);
+    }
+  };
+
+  const comparison = useMemo(() => {
+    if (compareUserId === null) return null;
+    const a = new Set(userApps.map((x) => x.packageName));
+    const b = new Set(compareApps.map((x) => x.packageName));
+    const both: string[] = [];
+    const onlyA: string[] = [];
+    const onlyB: string[] = [];
+    for (const p of a) {
+      if (b.has(p)) both.push(p);
+      else onlyA.push(p);
+    }
+    for (const p of b) {
+      if (!a.has(p)) onlyB.push(p);
+    }
+    return { both: both.sort(), onlyA: onlyA.sort(), onlyB: onlyB.sort() };
+  }, [userApps, compareApps, compareUserId]);
 
   useEffect(() => {
     void loadUsers();
@@ -346,16 +396,80 @@ export const UsersView: React.FC<UsersViewProps> = ({
           })}
         </div>
 
-        {/* Associated apps for inspected user */}
-        <div className="lg:col-span-7 rounded-2xl border border-white/[0.07] bg-[#121420] p-5">
-          <div className="flex items-center justify-between mb-3">
+        {/* Associated apps + Profile Comparison for inspected user */}
+        <div className="lg:col-span-7 rounded-2xl border border-white/[0.07] bg-[#121420] p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-bold text-white">
               Aplicativos associados ao Usuário ID {inspectingUserId}
             </h3>
-            <span className="text-xs font-mono tabular-nums text-slate-400">
-              {userApps.length} pacote(s)
-            </span>
+            <div className="flex items-center gap-2">
+              {users.length > 1 && (
+                <select
+                  aria-label="Comparar aplicativos com outro perfil"
+                  value={compareUserId ?? ''}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    void loadComparisonApps(v === '' ? null : Number(v));
+                  }}
+                  className="rounded-lg border border-white/10 bg-[#0B0C14] px-2.5 py-1 text-[11px] font-mono text-white"
+                >
+                  <option value="">Comparar com outro perfil...</option>
+                  {users
+                    .filter((u) => u.id !== inspectingUserId)
+                    .map((u) => (
+                      <option key={u.id} value={u.id}>
+                        Comparar vs ID {u.id} ({u.name})
+                      </option>
+                    ))}
+                </select>
+              )}
+              <span className="text-xs font-mono tabular-nums text-slate-400">
+                {userApps.length} pacote(s)
+              </span>
+            </div>
           </div>
+
+          {appsNotice && (
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+              {appsNotice}
+            </div>
+          )}
+
+          {comparison && (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 rounded-xl border border-white/[0.06] bg-[#0B0C14] p-3 text-[11px]">
+              <div>
+                <div className="font-semibold text-violet-300 mb-1">
+                  Apenas ID {inspectingUserId} ({comparison.onlyA.length})
+                </div>
+                <div className="max-h-28 overflow-y-auto font-mono text-slate-300 space-y-0.5">
+                  {comparison.onlyA.slice(0, 40).map((p) => (
+                    <div key={p} className="truncate">{p}</div>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <div className="font-semibold text-emerald-300 mb-1">
+                  Em Ambos ({comparison.both.length})
+                </div>
+                <div className="max-h-28 overflow-y-auto font-mono text-slate-300 space-y-0.5">
+                  {comparison.both.slice(0, 40).map((p) => (
+                    <div key={p} className="truncate">{p}</div>
+                  ))}
+                </div>
+              </div>
+              <div>
+                <div className="font-semibold text-sky-300 mb-1">
+                  Apenas ID {compareUserId} ({comparison.onlyB.length})
+                </div>
+                <div className="max-h-28 overflow-y-auto font-mono text-slate-300 space-y-0.5">
+                  {comparison.onlyB.slice(0, 40).map((p) => (
+                    <div key={p} className="truncate">{p}</div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
           <div className="max-h-[460px] overflow-y-auto divide-y divide-white/[0.05] text-xs">
             {userApps.map((app) => (
               <div key={app.packageName} className="flex items-center justify-between py-2 gap-3">

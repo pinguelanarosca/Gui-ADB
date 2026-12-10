@@ -1,4 +1,4 @@
-import { Globe, Monitor, Moon, Power, RefreshCw, RotateCcw, Sliders, Usb } from 'lucide-react';
+import { Globe, Monitor, Moon, Power, RefreshCw, RotateCcw, Sliders, Sun, Usb } from 'lucide-react';
 import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { ConfirmBatchModal } from '../components/ConfirmBatchModal';
@@ -21,8 +21,10 @@ export const AdvancedSettingsView: React.FC<AdvancedSettingsViewProps> = ({
   const [loading, setLoading] = useState(false);
   const [densityInput, setDensityInput] = useState('');
   const [sizeInput, setSizeInput] = useState('');
+  const [brightnessInput, setBrightnessInput] = useState(128);
   const [dnsMode, setDnsMode] = useState('off');
   const [dnsHostname, setDnsHostname] = useState('');
+  const [powerNotice, setPowerNotice] = useState<string | null>(null);
   const [rebootConfirmMode, setRebootConfirmMode] = useState<string | null>(null);
   const lastReloadJobRef = useRef<string | null>(null);
 
@@ -36,6 +38,10 @@ export const AdvancedSettingsView: React.FC<AdvancedSettingsViewProps> = ({
       setDnsHostname(res.settings.privateDnsSpecifier || '');
       setDensityInput(res.settings.wmDensityOverride || '');
       setSizeInput(res.settings.wmSizeOverride || '');
+      if (res.settings.screenBrightness) {
+        const b = Number(res.settings.screenBrightness);
+        if (Number.isFinite(b) && b >= 0 && b <= 255) setBrightnessInput(b);
+      }
     } finally {
       setLoading(false);
     }
@@ -76,7 +82,7 @@ export const AdvancedSettingsView: React.FC<AdvancedSettingsViewProps> = ({
   const handleReboot = async () => {
     if (!serial || !rebootConfirmMode) return;
     await api.enqueueOperation({
-      title: `Reiniciar dispositivo (${rebootConfirmMode})`,
+      title: rebootConfirmMode === 'shutdown' ? 'Desligar aparelho (reboot -p)' : `Reiniciar dispositivo (${rebootConfirmMode})`,
       type: 'device_reboot',
       deviceSerial: serial,
       userId,
@@ -85,6 +91,17 @@ export const AdvancedSettingsView: React.FC<AdvancedSettingsViewProps> = ({
     });
     setRebootConfirmMode(null);
     onJobEnqueued();
+  };
+
+  const handlePowerKey = async (action: 'power' | 'wakeup' | 'sleep', label: string) => {
+    if (!serial) return;
+    setPowerNotice(null);
+    try {
+      const res = await api.sendPowerKeyEvent(serial, action);
+      setPowerNotice(res.ok ? `Comando "${label}" enviado ao aparelho.` : res.output);
+    } catch (err) {
+      setPowerNotice(err instanceof Error ? err.message : 'Erro ao enviar evento de energia.');
+    }
   };
 
   if (!serial) {
@@ -363,6 +380,81 @@ export const AdvancedSettingsView: React.FC<AdvancedSettingsViewProps> = ({
 
             <div>
               <div className="flex items-center gap-1.5 text-slate-300 font-medium mb-1.5">
+                <Sun className="h-3.5 w-3.5 text-amber-400" />
+                Brilho ({snapshot?.screenBrightness ?? 'N/D'}) &amp; Rotação
+              </div>
+              <div className="space-y-2">
+                <div className="flex items-center gap-2">
+                  <input
+                    type="range"
+                    aria-label="Brilho da tela"
+                    min={0}
+                    max={255}
+                    value={brightnessInput}
+                    onChange={(e) => setBrightnessInput(Number(e.target.value))}
+                    className="flex-1 accent-violet-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void applySetting(
+                        `Definir brilho manual (${brightnessInput})`,
+                        'system',
+                        'screen_brightness',
+                        String(brightnessInput),
+                        snapshot?.screenBrightness ?? '128',
+                      )
+                    }
+                    className="rounded-lg bg-violet-600 px-2.5 py-1 font-mono text-[11px] font-semibold text-white hover:bg-violet-500"
+                  >
+                    {brightnessInput}
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void applySetting(
+                        'Brilho automático',
+                        'system',
+                        'screen_brightness_mode',
+                        snapshot?.screenBrightnessMode === '1' ? '0' : '1',
+                        snapshot?.screenBrightnessMode ?? '0',
+                      )
+                    }
+                    className={`rounded-lg px-2 py-1 text-[11px] ${
+                      snapshot?.screenBrightnessMode === '1'
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-[#181B2A] text-slate-300'
+                    }`}
+                  >
+                    Brilho Auto: {snapshot?.screenBrightnessMode === '1' ? 'ON' : 'OFF'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void applySetting(
+                        'Rotação automática da tela',
+                        'system',
+                        'accelerometer_rotation',
+                        snapshot?.accelerometerRotation === '1' ? '0' : '1',
+                        snapshot?.accelerometerRotation ?? '1',
+                      )
+                    }
+                    className={`rounded-lg px-2 py-1 text-[11px] ${
+                      snapshot?.accelerometerRotation === '1'
+                        ? 'bg-sky-600 text-white'
+                        : 'bg-[#181B2A] text-slate-300'
+                    }`}
+                  >
+                    Rotação Auto: {snapshot?.accelerometerRotation === '1' ? 'ON' : 'OFF'}
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <div className="flex items-center gap-1.5 text-slate-300 font-medium mb-1.5">
                 <Usb className="h-3.5 w-3.5 text-sky-400" />
                 Modo USB ({snapshot?.usbConfiguration || 'N/D'})
               </div>
@@ -501,12 +593,40 @@ export const AdvancedSettingsView: React.FC<AdvancedSettingsViewProps> = ({
         <div className="rounded-2xl border border-white/[0.07] bg-[#121420] p-5 space-y-4">
           <div className="flex items-center gap-2 text-sm font-bold text-white">
             <Power className="h-4 w-4 text-amber-400" />
-            Energia e Modos de Reinicialização
+            Energia, Tela e Modos de Reinicialização
           </div>
           <p className="text-xs text-slate-400">
-            Reinicie o smartphone diretamente para o sistema, Recovery ou Bootloader/Fastboot sem comandos manuais.
+            Controle o estado da tela (<span className="font-mono">keyevent</span>) ou reinicie/desligue o aparelho com segurança.
           </p>
-          <div className="grid grid-cols-3 gap-2.5">
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => void handlePowerKey('wakeup', 'Acordar Tela')}
+              className="rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-3 py-2 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
+            >
+              Acordar Tela
+            </button>
+            <button
+              type="button"
+              onClick={() => void handlePowerKey('sleep', 'Suspender Tela')}
+              className="rounded-xl border border-sky-500/25 bg-sky-500/10 px-3 py-2 text-xs font-medium text-sky-300 hover:bg-sky-500/20"
+            >
+              Suspender Tela
+            </button>
+            <button
+              type="button"
+              onClick={() => void handlePowerKey('power', 'Botão Power')}
+              className="rounded-xl border border-white/10 bg-[#181B2A] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-[#22263A]"
+            >
+              Botão Power (On/Off)
+            </button>
+          </div>
+          {powerNotice && (
+            <div className="rounded-lg border border-violet-500/30 bg-violet-500/10 px-3 py-1.5 text-[11px] text-violet-200">
+              {powerNotice}
+            </div>
+          )}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-2 border-t border-white/[0.06]">
             <button
               type="button"
               onClick={() => setRebootConfirmMode('system')}
@@ -526,7 +646,14 @@ export const AdvancedSettingsView: React.FC<AdvancedSettingsViewProps> = ({
               onClick={() => setRebootConfirmMode('bootloader')}
               className="rounded-xl border border-rose-500/25 bg-rose-500/10 px-3 py-2.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
             >
-              Bootloader / Fastboot
+              Bootloader
+            </button>
+            <button
+              type="button"
+              onClick={() => setRebootConfirmMode('shutdown')}
+              className="rounded-xl border border-rose-600/40 bg-rose-600/20 px-3 py-2.5 text-xs font-semibold text-rose-200 hover:bg-rose-600/30"
+            >
+              Desligar Aparelho
             </button>
           </div>
         </div>
@@ -534,13 +661,21 @@ export const AdvancedSettingsView: React.FC<AdvancedSettingsViewProps> = ({
 
       <ConfirmBatchModal
         open={Boolean(rebootConfirmMode)}
-        title={`Reiniciar para ${rebootConfirmMode}`}
-        description="O dispositivo será desconectado temporariamente enquanto reinicia."
+        title={rebootConfirmMode === 'shutdown' ? 'Desligar aparelho Android' : `Reiniciar para ${rebootConfirmMode}`}
+        description={
+          rebootConfirmMode === 'shutdown'
+            ? 'O smartphone será desligado completamente via adb reboot -p e precisará ser ligado manualmente pelo botão físico.'
+            : 'O dispositivo será desconectado temporariamente enquanto reinicia.'
+        }
         deviceSerial={serial}
         userId={userId}
-        targets={[`adb -s ${serial} reboot ${rebootConfirmMode === 'system' ? '' : rebootConfirmMode}`.trim()]}
+        targets={[
+          `adb -s ${serial} reboot ${
+            rebootConfirmMode === 'system' ? '' : rebootConfirmMode === 'shutdown' ? '-p' : rebootConfirmMode
+          }`.trim(),
+        ]}
         destructive
-        confirmLabel="Confirmar Reinicialização"
+        confirmLabel={rebootConfirmMode === 'shutdown' ? 'Desligar Agora' : 'Confirmar Reinicialização'}
         onCancel={() => setRebootConfirmMode(null)}
         onConfirm={() => void handleReboot()}
       />

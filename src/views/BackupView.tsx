@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   Archive,
+  ArrowRightLeft,
   CheckCircle2,
   Download,
   FolderArchive,
@@ -10,10 +11,11 @@ import {
   Settings2,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
-import { BackupArchiveInfo, DeviceCapabilities, OperationJob } from '../types/adb';
+import { BackupArchiveInfo, DeviceCapabilities, ExportedApkEntry, OperationJob } from '../types/adb';
 import { formatBytes, formatTimestamp } from '../utils/formatters';
 
 interface BackupViewProps {
@@ -51,6 +53,18 @@ export const BackupView: React.FC<BackupViewProps> = ({
   const [abLabel, setAbLabel] = useState('');
   const [abIncludeApk, setAbIncludeApk] = useState(false);
   const [abShared, setAbShared] = useState(false);
+
+  // Settings JSON Diff Modal
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [diffIdA, setDiffIdA] = useState('');
+  const [diffIdB, setDiffIdB] = useState('');
+  const [diffLoading, setDiffLoading] = useState(false);
+  const [diffEntries, setDiffEntries] = useState<Array<{ ns: string; key: string; valA: string; valB: string }>>([]);
+
+  // Exported APK Bundle Reinstall Modal
+  const [reinstallModalOpen, setReinstallModalOpen] = useState(false);
+  const [exportedList, setExportedList] = useState<ExportedApkEntry[]>([]);
+  const [selectedExportPkgs, setSelectedExportPkgs] = useState<Set<string>>(new Set());
 
   const restoreFileRef = useRef<HTMLInputElement>(null);
 
@@ -208,6 +222,74 @@ export const BackupView: React.FC<BackupViewProps> = ({
       await loadBackups();
     } catch (err) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : 'Falha ao excluir backup local.' });
+    }
+  };
+
+  const settingsBackups = useMemo(
+    () => backups.filter((b) => b.kind === 'settings_json'),
+    [backups],
+  );
+
+  const runSettingsDiff = async (idA: string, idB: string) => {
+    if (!idA || !idB) return;
+    setDiffLoading(true);
+    try {
+      const [resA, resB] = await Promise.all([
+        api.getSettingsBackupContent(idA),
+        api.getSettingsBackupContent(idB),
+      ]);
+      const diffs: Array<{ ns: string; key: string; valA: string; valB: string }> = [];
+      for (const ns of ['global', 'system', 'secure'] as const) {
+        const mapA = resA.settings?.[ns] || {};
+        const mapB = resB.settings?.[ns] || {};
+        const keys = new Set([...Object.keys(mapA), ...Object.keys(mapB)]);
+        for (const key of Array.from(keys).sort()) {
+          const valA = mapA[key] ?? '(ausente)';
+          const valB = mapB[key] ?? '(ausente)';
+          if (valA !== valB) {
+            diffs.push({ ns, key, valA, valB });
+          }
+        }
+      }
+      setDiffEntries(diffs);
+    } finally {
+      setDiffLoading(false);
+    }
+  };
+
+  const openDiffModal = () => {
+    if (settingsBackups.length < 2) return;
+    const a = settingsBackups[0].id;
+    const b = settingsBackups[1].id;
+    setDiffIdA(a);
+    setDiffIdB(b);
+    setDiffOpen(true);
+    void runSettingsDiff(a, b);
+  };
+
+  const openReinstallModal = async () => {
+    setReinstallModalOpen(true);
+    setSelectedExportPkgs(new Set());
+    try {
+      const res = await api.listExportedApks();
+      setExportedList(res.exported);
+    } catch {
+      setExportedList([]);
+    }
+  };
+
+  const handleConfirmReinstall = async () => {
+    if (!serial || selectedExportPkgs.size === 0) return;
+    try {
+      const res = await api.reinstallExportedApks(serial, Array.from(selectedExportPkgs), userId, false);
+      setReinstallModalOpen(false);
+      setFeedback({
+        ok: true,
+        text: `Reinstalação de ${res.job.totalItems} pacote(s) exportado(s) adicionada à fila.`,
+      });
+      onJobEnqueued();
+    } catch (err) {
+      setFeedback({ ok: false, text: err instanceof Error ? err.message : 'Erro ao reinstalar APKs.' });
     }
   };
 
@@ -400,18 +482,30 @@ export const BackupView: React.FC<BackupViewProps> = ({
 
       {/* 4. Local Backups List */}
       <div className="rounded-2xl border border-white/[0.07] bg-[#121420] p-5 space-y-4">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="text-sm font-bold text-white">
             Backups Locais Armazenados ({backups.length})
           </h3>
-          <button
-            type="button"
-            onClick={() => void loadBackups()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#181B2A] px-3 py-1.5 text-xs text-slate-200 hover:bg-[#22263A]"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loadingList ? 'animate-spin' : ''}`} />
-            Atualizar Lista
-          </button>
+          <div className="flex items-center gap-2">
+            {settingsBackups.length >= 2 && (
+              <button
+                type="button"
+                onClick={openDiffModal}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#181B2A] px-3 py-1.5 text-xs text-sky-300 hover:bg-[#22263A]"
+              >
+                <ArrowRightLeft className="h-3.5 w-3.5" />
+                Comparar Snapshots JSON
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => void loadBackups()}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#181B2A] px-3 py-1.5 text-xs text-slate-200 hover:bg-[#22263A]"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingList ? 'animate-spin' : ''}`} />
+              Atualizar Lista
+            </button>
+          </div>
         </div>
 
         {backups.length === 0 ? (
@@ -426,9 +520,28 @@ export const BackupView: React.FC<BackupViewProps> = ({
                   <div className="font-mono font-semibold text-white truncate">{b.name}</div>
                   <div className="text-[11px] text-slate-400 mt-0.5">
                     {backupTypeLabel(b.kind)} · {b.isDirectory ? 'Pasta local' : formatBytes(b.sizeBytes)} · {formatTimestamp(b.createdAt)}
+                    {b.deviceSerial ? ` · Serial: ${b.deviceSerial}` : ''}
                   </div>
+                  {(b.sha256 || b.notes) && (
+                    <div className="text-[10px] font-mono text-slate-500 truncate mt-0.5" title={b.sha256}>
+                      {b.sha256 ? `SHA-256: ${b.sha256.slice(0, 16)}…` : ''}
+                      {b.sha256 && b.notes ? ' · ' : ''}
+                      {b.notes || ''}
+                    </div>
+                  )}
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
+                  {b.kind === 'apk_bundle' && b.id === 'exported-apks-library' && (
+                    <button
+                      type="button"
+                      disabled={!serial || busyAction !== null}
+                      onClick={() => void openReinstallModal()}
+                      className="inline-flex items-center gap-1 rounded-lg bg-violet-600/20 border border-violet-500/30 px-2.5 py-1.5 text-[11px] font-medium text-violet-300 hover:bg-violet-600/30 disabled:opacity-40"
+                    >
+                      <Upload className="h-3 w-3" />
+                      Reinstalar APKs
+                    </button>
+                  )}
                   {(b.kind === 'adb_ab' || b.kind === 'settings_json') && (
                     <button
                       type="button"
@@ -450,20 +563,145 @@ export const BackupView: React.FC<BackupViewProps> = ({
                       Baixar
                     </a>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => void handleDeleteBackup(b.id)}
-                    aria-label={`Excluir backup ${b.name}`}
-                    className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-400 hover:bg-rose-500/20"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
+                  {b.id !== 'exported-apks-library' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteBackup(b.id)}
+                      aria-label={`Excluir backup ${b.name}`}
+                      className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-400 hover:bg-rose-500/20"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  )}
                 </div>
               </div>
             ))}
           </div>
         )}
       </div>
+
+      {/* Settings JSON Diff Modal */}
+      {diffOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-3xl rounded-2xl border border-white/10 bg-[#121420] p-5 space-y-4 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-bold text-white text-sm">Comparação (Diff) de Snapshots de Configurações</div>
+              <button
+                type="button"
+                onClick={() => setDiffOpen(false)}
+                className="rounded-lg p-1 text-slate-400 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <select
+                aria-label="Snapshot A"
+                value={diffIdA}
+                onChange={(e) => {
+                  setDiffIdA(e.target.value);
+                  void runSettingsDiff(e.target.value, diffIdB);
+                }}
+                className="rounded-xl border border-white/10 bg-[#0B0C14] px-3 py-1.5 font-mono text-white"
+              >
+                {settingsBackups.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Snapshot B"
+                value={diffIdB}
+                onChange={(e) => {
+                  setDiffIdB(e.target.value);
+                  void runSettingsDiff(diffIdA, e.target.value);
+                }}
+                className="rounded-xl border border-white/10 bg-[#0B0C14] px-3 py-1.5 font-mono text-white"
+              >
+                {settingsBackups.map((b) => (
+                  <option key={b.id} value={b.id}>
+                    {b.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="max-h-80 overflow-y-auto rounded-xl border border-white/[0.06] bg-[#0B0C14] divide-y divide-white/[0.05] font-mono text-[11px]">
+              {diffLoading ? (
+                <div className="p-6 text-center text-slate-400">Calculando diferenças...</div>
+              ) : diffEntries.length === 0 ? (
+                <div className="p-6 text-center text-slate-400">Nenhuma diferença encontrada entre estes dois snapshots.</div>
+              ) : (
+                diffEntries.map((d) => (
+                  <div key={`${d.ns}.${d.key}`} className="p-2.5 grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <span className="text-violet-300 truncate">{d.ns}.{d.key}</span>
+                    <span className="text-rose-300 truncate">A: {d.valA}</span>
+                    <span className="text-emerald-300 truncate">B: {d.valB}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Reinstall Exported APKs Modal */}
+      {reinstallModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+          <div className="w-full max-w-xl rounded-2xl border border-white/10 bg-[#121420] p-5 space-y-4 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <div className="font-bold text-white text-sm">Reinstalar APKs Exportados (Perfil ID {userId})</div>
+              <button
+                type="button"
+                onClick={() => setReinstallModalOpen(false)}
+                className="rounded-lg p-1 text-slate-400 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="max-h-64 overflow-y-auto rounded-xl border border-white/[0.06] bg-[#0B0C14] divide-y divide-white/[0.05]">
+              {exportedList.map((e) => (
+                <label key={e.packageName} className="flex items-center justify-between gap-2 px-3 py-2 cursor-pointer">
+                  <span className="flex items-center gap-2 min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={selectedExportPkgs.has(e.packageName)}
+                      onChange={() => {
+                        setSelectedExportPkgs((prev) => {
+                          const next = new Set(prev);
+                          if (next.has(e.packageName)) next.delete(e.packageName);
+                          else next.add(e.packageName);
+                          return next;
+                        });
+                      }}
+                      className="rounded border-white/20 accent-violet-600"
+                    />
+                    <span className="font-mono text-white truncate">{e.packageName}</span>
+                  </span>
+                  <span className="font-mono text-slate-400 shrink-0">{formatBytes(e.totalBytes)}</span>
+                </label>
+              ))}
+            </div>
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setReinstallModalOpen(false)}
+                className="rounded-xl border border-white/10 bg-[#181B2A] px-3 py-2 text-slate-300"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={selectedExportPkgs.size === 0}
+                onClick={() => void handleConfirmReinstall()}
+                className="rounded-xl bg-violet-600 px-4 py-2 font-semibold text-white hover:bg-violet-500 disabled:opacity-40"
+              >
+                Reinstalar ({selectedExportPkgs.size})
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

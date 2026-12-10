@@ -1,50 +1,43 @@
-# Arquitetura Técnica — ADB Control Center
+# Arquitetura Técnica e Segurança — ADB Control Center
 
 ## 1. Visão Geral
 
-O **ADB Control Center** é uma plataforma local de administração avançada para dispositivos Android via ADB (`Android Debug Bridge`) e `scrcpy`, projetada prioritariamente para Ubuntu Desktop sem exigir privilégios administrativos (`root`) no host ou no smartphone.
+O **ADB Control Center** é uma plataforma local de administração avançada para dispositivos Android via ADB (`Android Debug Bridge`) e `scrcpy`, projetada prioritariamente para **Ubuntu Desktop** sem exigir privilégios administrativos (`root`) no host ou no smartphone.
 
-- **Frontend**: React 19 + TypeScript + Tailwind CSS v4 (16 módulos operacionais incluindo Backup e Restauração).
-- **Backend Local**: Node.js + Express (`server.ts` + fábrica testável `server/app.ts`), servindo a SPA compilada (`dist/`) em produção ou Vite Middleware em desenvolvimento.
-- **Comunicação em Tempo Real**: Server-Sent Events (`/api/events` e `/api/devices/:serial/logcat/stream`) para fila assíncrona, estado de pausa, progresso de atualizações e Logcat.
-- **Persistência Local**: Armazenamento atômico em JSON (`data/adb-control-center.json` ou `ADB_CC_DATA_DIR`) para configurações, favoritos do terminal, histórico de comandos, histórico de operações (`queuedItems` para reexecução e metadados de reversão) e histórico de atualizações.
-
----
-
-## 2. Segurança e Isolamento de Rede
-
-1. **Vínculo em Loopback e Proteção HTTP Local (`/api/*`)**: Na instalação desktop Ubuntu (serviço `systemd --user` e lançador local), o backend vincula-se exclusivamente a `127.0.0.1:3040` (`ADB_CC_HOST=127.0.0.1`, `PORT=3040`, `ADB_CC_LOCAL_ONLY=1`). O middleware em `server/app.ts` rejeita com HTTP `403` conexões não-loopback, cabeçalhos `Host` estranhos (anti-DNS rebinding), requisições `Sec-Fetch-Site: cross-site` e cabeçalhos `Origin`/`Referer` cross-origin em métodos mutantes.
-2. **Prevenção de Injeção de Comandos e Quoting POSIX**: Todas as chamadas a `adb`, `scrcpy` e `git` utilizam `child_process.execFile` ou `spawn` com `shell: false`. Argumentos encaminhados ao shell interno do Android (`ls`, `mkdir`, `mv`, `cp`, `rm`, `head`, `md5sum`, `sha256sum`, `du`, `find`, `settings put`, `pm create-user`, `sh -c`) são encapsulados por `quotePosixShellArg` e validados por `isSafeAndroidPath` e `isSafeUserName`. O Terminal ADB integrado rejeita metacaracteres (`;`, `|`, `&`, `$`, `` ` ``, `>`, `<`, `(`, `)`, `\`, `\r`, `\n`).
-3. **Confinamento de Caminhos e Uploads**: Transferências (`adb push/pull`), exportações de APKs, bugreports, backups locais (`/api/backups/*` via `isSafeBackupId` e `resolveContainedPath`) e exclusões de limpeza validam prefixo e bloqueiam `..` e raízes protegidas. Erros do `multer` retornam resposta JSON `400` via handler centralizado.
-4. **Proteção de Componentes Críticos**: `server/adb/safety.ts` mantém o catálogo de pacotes essenciais (`android`, `com.android.systemui`, `com.android.settings`, `com.google.android.gms`, launchers OEM, etc.), bloqueando desinstalação ou limpeza de dados acidental.
+- **Frontend:** React 19 + TypeScript + Tailwind CSS v4 (16 views operacionais reutilizando tema escuro `#090A10` / `#121420`, tabelas densas, seleção múltipla e modais explícitos de confirmação).
+- **Backend Local:** Node.js + Express (`server.ts` + fábrica testável `server/app.ts`), servindo o bundle compilado (`dist/`) em produção ou Vite Middleware em desenvolvimento.
+- **Comunicação em Tempo Real:** Server-Sent Events (`GET /api/events` e `GET /api/devices/:serial/logcat/stream`) para atualização imediata de fila, estado de pausa, auto-updater e Logcat sem polling cego.
+- **Persistência Local:** Armazenamento atômico em JSON (`data/adb-control-center.json` ou `ADB_CC_DATA_DIR`) para configurações, favoritos/histórico do terminal, histórico de atualizações e jobs da fila (`queuedItems` com `itemId` e `resultStatus`).
 
 ---
 
-## 3. Camada Centralizada ADB, Backup e Fila Assíncrona
+## 2. Segurança Transversal e Invariantes
 
-- **`server/adb/runner.ts`**: Centraliza detecção de binários (`adb`, `scrcpy`, `git`), pareamento e conexão USB/Wi-Fi, telemetria de bateria/RAM/CPU/rede/térmica, usuários com enriquecimento de `dumpsys user` (incluindo Private Space no Android 15+, Work Profile e Clone), permissões + `appops`, serviços em execução (`dumpsys activity services`), top activity, análise de armazenamento + deduplicação `md5sum`, volumes (`sm list-volumes` + `df`), varredura de limpeza completa (`allPaths` até 5000 itens), pré-visualização truncada de arquivos texto, `bugreport`, `screencap`, e backups locais (`.ab`, snapshots `/sdcard`, pacotes APK e JSON de configurações).
-- **`server/queue/operationQueue.ts`**: Reconcilia jobs interrompidos (`running`/`pending`) após reinicializações no construtor, executa lotes item a item com suporte a `pause()`, `resume()`, `cancelJob()`, `retryJob(id, onlyFailed)`, cálculo de ETA (`estimatedRemainingMs`), aborto seguro em desconexão (`device not found`/`offline`), scripts de limpeza sem expansão de glob no host e reversão em um clique (`install-existing`, `enable`, `disable`, `pm grant/revoke`, `settings put`, `wm`, `cmd uimode night`).
-
----
-
-## 4. Atualizador Automático Integrado via Git (`server/updater/gitUpdater.ts`)
-
-Pipeline autônomo completo: **detectar → baixar em staging → atualizar dependências → compilar → validar → aguardar ADB → preservar backup → instalar → reiniciar**.
-
-### Confiabilidade, Isolamento no systemd e Rollback
-
-1. **Verificação Automática e Proteção Local**: Compara `HEAD` com `<remote>/<branch>` (`https://github.com/pinguelanarosca/Gui-ADB.git`, branch `main`), respeitando `git status --porcelain` via `filterDirtyLines` para nunca sobrescrever alterações locais.
-2. **Drenagem ADB e Backup**: Aguarda `opQueue.waitUntilIdle()` antes da troca, e preserva código anterior, `dist/` e `node_modules/` em `.updater-backup/`, mantendo `data/` intacto.
-3. **Supervisor Externo Isolado (`server/updater/supervisor.ts` + `server.ts`)**: Copia os arquivos do supervisor para um diretório temporário isolado (`updater-runtime-*`, reutilizando código/dependências da versão anterior em `.updater-backup/` quando disponível) e o inicia em escopo independente via `systemd-run --user --scope` com unidade principal configurada com `KillMode=process` e `Restart=on-failure`, evitando terminação pelo cgroup ou disputa durante `systemctl --user restart`.
-4. **Validação Estrita em `/api/health` e Anti-Loop**: `probeHealth` verifica `ok === true`, `service === 'adb-control-center'`, `expectedPort`, `forbidPid`, `expectedPid` e `commit === toCommit`. Em caso de falha, restaura código, dependências, `dist/` e `git reset --hard <fromCommit>`, reinicia a versão anterior validando `/api/health`, registra o commit em `failedCommits` para evitar loops infinitos e remove `runtimeCopyDir` no `finally`.
+1. **Vínculo em Loopback e Proteção HTTP Local (`/api/*`):** Na instalação desktop Ubuntu, o backend vincula-se exclusivamente a `127.0.0.1:3040` (`ADB_CC_HOST=127.0.0.1`, `PORT=3040`, `ADB_CC_LOCAL_ONLY=1`). O middleware em `server/app.ts` rejeita com HTTP `403` conexões não-loopback, cabeçalhos `Host` inválidos (anti-DNS rebinding), `Sec-Fetch-Site: cross-site` e cabeçalhos `Origin`/`Referer` cross-origin em métodos mutantes (`POST`, `PUT`, `PATCH`, `DELETE`).
+2. **Prevenção de Injeção de Comandos e Quoting POSIX:** Todas as chamadas a `adb`, `scrcpy` e `git` usam `child_process.execFile` ou `spawn` com `shell: false`. Argumentos encaminhados ao shell Android são encapsulados por `quotePosixShellArg` e validados por `isValidDeviceSerial`, `isValidUserId`, `isValidPackageName`, `isValidPermissionName`, `isSafeUserName` e `isSafeAndroidPath`. O Terminal ADB bloqueia `; | & $ \` > < ( ) \`.
+3. **Segurança Fail-Closed em Caminhos Android (TOCTOU e Symlinks):** `validateSafeAndroidPath`, `validateDestructiveAndroidPath` e `AdbRunner.probeAndValidateRemotePath` normalizam caminhos, aplicam aliases por `userId` (`/sdcard` ↔ `/storage/emulated/<uid>`), bloqueiam raízes sensíveis (`/storage/enc_emulated`, `/mnt/pass_through`, `/mnt/androidwritable`, `/mnt/installer`, `Android/data`, `Android/obb`) e recusam execução se o probe falhar, expirar (timeout) ou detectar desvio de symlink/pai efetivo.
+4. **Confinamento de Backups e Limpeza de Uploads:** Backups em `backups/` e manifestos `.manifests/` são validados via `isSafeBackupId` e `resolveContainedPath`. Uploads multipart (`multer`, limite 1 GB) removem temporários em `finally`, exceto APKs enfileirados em `install-independent` / `reinstall-exported`, que ficam isolados em `<dataDir>/staged-apks` até concluir com `success`.
+5. **Proteção de Componentes Essenciais:** `server/adb/safety.ts` cataloga pacotes e processos críticos do sistema (`android`, `com.android.systemui`, `com.android.settings`, `com.google.android.gms`, launchers OEM), bloqueando desinstalação, limpeza destrutiva ou `force-stop` acidental.
 
 ---
 
-## 5. Instalador, Migração udev, Portas e Desinstalador Ubuntu
+## 3. Camada Centralizada ADB, Multi-APK, scrcpy e Fila Assíncrona
 
-- **Portas & Sincronização (`server/network/portManager.ts`)**: Porta padrão `3040` em `127.0.0.1` com detecção de conflito e seleção automática (`3041..3100`), persistida em `data/runtime-port` e sincronizada entre unidade `systemd --user`, lançador e backend.
-- **Instalador (`install.sh` / `scripts/install-ubuntu.sh`)**: Valida Node `^20.19.0 || >=22.12.0`, instala dependências do sistema, executa `migrate_legacy_app_udev_rules()` para remover regras antigas `MODE="0666"` comprovadamente marcadas por `# Managed (exclusively)? by adb-control-center` (sem tocar em regras do sistema ou de terceiros), instala regras `MODE="0660", GROUP="plugdev", TAG+="uaccess"` por fabricante quando ausentes, clona sem sujar o Git, compila, gera unidade systemd com `KillMode=process` e só finaliza após validar `GET /api/health`.
-- **Desinstalador (`uninstall.sh` / `scripts/uninstall-ubuntu.sh`)**: Encerra serviço e processos da app, suporta `--keep-data`, remove exclusivamente artefatos da aplicação (`51-adb-control-center-android.rules`, unidade systemd, atalho, executáveis, uploads temporários) preservando dependências compartilhadas e regras de terceiros.
+- **`server/adb/runner.ts` & `server/adb/parsers.ts`:**
+  - Detecção de binários (`adb`, `scrcpy`, `git`), capabilities dinâmicas por dispositivo/SDK, enriquecimento de usuários via `dumpsys user` (incluindo Private Space SDK 35+ e MIUI Second Space/XSpace), detalhes de APK (`firstInstallTime`, `lastUpdateTime`, tamanho e contagem de splits), `openAppSettings` e `sendPowerKeyEvent`.
+  - Limpeza consciente do `userId` (`apk_leftovers`, `.thumbnails`, `.tmp/.log/.bak`, diretórios vazios com até 5000 `allPaths`) e análise de armazenamento com `categoryBreakdown`, `oldFiles` e verificação de duplicados `SHA-256` (com fallback para `MD5`).
+  - Backups com manifestos laterais (`.manifests/<id>.json` + SHA-256), biblioteca de APKs exportados (`GET /api/apps/exported` e `POST /api/devices/:serial/apps/reinstall-exported`) e leitura de snapshots JSON (`GET /api/backups/:id/settings-content`).
+- **`server/adb/apkSplit.ts`:** Separa **APKs Independentes** (`POST .../install-independent` na fila `app_install`) de **Split APKs** (`POST .../install-multiple`, validando e ordenando `base.apk` antes dos splits).
+- **`server/scrcpy/manager.ts`:** Detecta dinamicamente `--fullscreen`, `--no-audio`, `--no-control`, `--no-clipboard-autosync` e `--lock-video-orientation` vs `--orientation` (v1.x vs v2.x/3.x), gerencia múltiplas sessões simultâneas e confirma encerramento seguro.
+- **`server/queue/operationQueue.ts`:** Atribui `itemId` persistente e `resultStatus` (`success`, `confirmed_failure`, `unexecuted`, `unknown_result`), reconcilia jobs interrompidos (`partial` vs `failed`), suporta reexecução seletiva por `itemIds` com bloqueio explícito para itens destrutivos `unknown_result` (salvo `includeUnknownResult: true`), aborta lotes restantes se o aparelho ficar `offline`/`not found` e implementa reversão de operações tecnicamente reversíveis.
 
+---
 
+## 4. Atualizador Git, Supervisor Isolado, Instalador e Homologação Ubuntu
 
+- **Auto-Updater & Supervisor (`server/updater/gitUpdater.ts`, `supervisor.ts`, `server.ts`):**
+  - Pipeline: **detectar → staging → dependências → build → validação → aguardar ADB → backup → aplicar → reiniciar**.
+  - Locks PID-aware em disco (`updater-apply.lock`, `updater-supervisor.lock`), handshake por `readyFile`, unidade `systemd --user` com `KillMode=process`, escopo isolado `systemd-run --user --scope` e `probeHealth` estrito (`ok: true`, `service === 'adb-control-center'`, `port`, `forbidPid`, `expectedPid`, `commit`).
+  - Em falha, restaura código, `node_modules`, `dist/` e commit anterior (`git reset --hard`), registra `failedCommits` anti-loop e remove `runtimeCopyDir`.
+- **Instalador, Desinstalador e Homologação (`install.sh`, `uninstall.sh`, `scripts/*.sh`):**
+  - Porta padrão `127.0.0.1:3040` (`portManager.ts` com fallback `3041..3100`), migração exclusiva de regras udev legadas `0666` marcadas pela própria app para `0660 + plugdev + uaccess`, validação `bash -n`, `--keep-data` no desinstalador e homologação não destrutiva via `scripts/homologate-ubuntu.sh`.

@@ -519,7 +519,19 @@ for _ in $(seq 1 40); do
     if node -e '
       const data = JSON.parse(process.argv[1]);
       const expectedPort = Number(process.argv[2]);
-      process.exit(data && data.ok === true && data.service === "adb-control-center" && Number(data.port) === expectedPort ? 0 : 1);
+      process.exit(
+        data &&
+          data.ok === true &&
+          data.service === "adb-control-center" &&
+          Number.isInteger(data.port) &&
+          data.port === expectedPort &&
+          Number.isInteger(data.pid) &&
+          data.pid > 0 &&
+          typeof data.commit === "string" &&
+          data.commit.length > 0
+          ? 0
+          : 1
+      );
     ' "${HEALTH_PAYLOAD}" "${SELECTED_PORT}" >/dev/null 2>&1; then
       HEALTH_OK=1
       break

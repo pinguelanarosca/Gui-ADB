@@ -262,9 +262,14 @@ export function classifyAndroidUserType(
   }
   if (
     ut.includes('profile.clone') ||
+    ut.includes('secondspace') ||
+    ut.includes('xspace') ||
     lowerName.includes('clone') ||
     lowerName.includes('dual') ||
     lowerName.includes('xspace') ||
+    lowerName.includes('second space') ||
+    lowerName.includes('segundo espaço') ||
+    lowerName.includes('segundo espaco') ||
     lowerName.includes('segundo') ||
     lowerName.includes('parallel')
   ) {
@@ -665,3 +670,20 @@ export function parseCpuInfoOutput(output: string): { hardware: string | null; c
   return { hardware, cores };
 }
 
+export function parseUserIdFromPsUser(psUser: string): number | null {
+  const m = psUser.trim().match(/^u(\d+)_/i);
+  if (!m) return null;
+  const uid = Number(m[1]);
+  return Number.isInteger(uid) && uid >= 0 ? uid : null;
+}
+
+export function categorizeFileExtension(extRaw: string): string {
+  const ext = extRaw.toLowerCase();
+  if (['.mp4', '.mkv', '.mov', '.avi', '.webm', '.3gp', '.m4v'].includes(ext)) return 'Vídeos';
+  if (['.jpg', '.jpeg', '.png', '.webp', '.gif', '.heic', '.heif', '.dng', '.raw'].includes(ext)) return 'Imagens';
+  if (['.mp3', '.flac', '.wav', '.aac', '.ogg', '.m4a', '.opus'].includes(ext)) return 'Áudio';
+  if (['.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.txt', '.md', '.csv', '.json', '.xml'].includes(ext)) return 'Documentos';
+  if (['.apk', '.apks', '.xapk', '.aab'].includes(ext)) return 'APKs';
+  if (['.zip', '.rar', '.7z', '.tar', '.gz', '.bz2', '.xz'].includes(ext)) return 'Compactados';
+  return 'Outros';
+}

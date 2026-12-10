@@ -1,5 +1,5 @@
-import { CheckSquare, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
-import React, { useEffect, useState } from 'react';
+import { CheckSquare, ChevronDown, ChevronUp, HardDrive, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { ConfirmBatchModal } from '../components/ConfirmBatchModal';
 import { CleanableCategory, OperationJob } from '../types/adb';
@@ -20,33 +20,50 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
 }) => {
   const [categories, setCategories] = useState<CleanableCategory[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set(['system_trim_caches', 'thumbnails']));
+  const [excludedPaths, setExcludedPaths] = useState<Set<string>>(new Set());
+  const [expandedCatId, setExpandedCatId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [freeBeforeBytes, setFreeBeforeBytes] = useState<number | null>(null);
+  const [freeAfterBytes, setFreeAfterBytes] = useState<number | null>(null);
+  const lastReloadJobRef = useRef<string | null>(null);
 
   const scan = async () => {
     if (!serial) return;
     setLoading(true);
     try {
-      const res = await api.scanCleaner(serial);
-      setCategories(res.categories);
+      const [scanRes, ovRes] = await Promise.all([
+        api.scanCleaner(serial, userId),
+        api.getDeviceOverview(serial).catch(() => null),
+      ]);
+      setCategories(scanRes.categories);
+      setExcludedPaths(new Set());
+      if (ovRes?.overview.storage.freeBytes !== undefined && ovRes.overview.storage.freeBytes !== null) {
+        if (freeBeforeBytes === null) {
+          setFreeBeforeBytes(ovRes.overview.storage.freeBytes);
+        } else {
+          setFreeAfterBytes(ovRes.overview.storage.freeBytes);
+        }
+      }
     } finally {
       setLoading(false);
     }
   };
 
   useEffect(() => {
+    setFreeBeforeBytes(null);
+    setFreeAfterBytes(null);
     void scan();
-  }, [serial]);
+  }, [serial, userId]);
 
   useEffect(() => {
-    if (
-      lastCompletedJob &&
-      lastCompletedJob.deviceSerial === serial &&
-      (lastCompletedJob.type === 'clean_paths' || lastCompletedJob.type === 'clean_trim_caches')
-    ) {
+    if (!lastCompletedJob || lastCompletedJob.deviceSerial !== serial) return;
+    if (lastCompletedJob.id === lastReloadJobRef.current) return;
+    if (lastCompletedJob.type === 'clean_paths' || lastCompletedJob.type === 'clean_trim_caches') {
+      lastReloadJobRef.current = lastCompletedJob.id;
       void scan();
     }
-  }, [lastCompletedJob]);
+  }, [lastCompletedJob, serial]);
 
   const toggle = (id: string) => {
     setSelectedIds((prev) => {
@@ -57,17 +74,35 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
     });
   };
 
+  const toggleExcludedPath = (p: string) => {
+    setExcludedPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(p)) next.delete(p);
+      else next.add(p);
+      return next;
+    });
+  };
+
   const selectedItems = categories.filter((c) => selectedIds.has(c.id));
   const totalRecoverable = selectedItems.reduce((acc, c) => acc + c.estimatedBytes, 0);
 
   const buildTargets = () => {
     const targets: string[] = [];
     for (const cat of selectedItems) {
-      if (cat.id === 'system_trim_caches') targets.push('__trim_caches__');
-      else if (cat.id === 'thumbnails') targets.push('__thumbnails__');
-      else if (cat.id === 'empty_dirs') targets.push('__empty_dirs__');
-      else if (cat.id === 'temp_logs') targets.push('__temp_logs__');
-      else targets.push(...(cat.allPaths || cat.samplePaths));
+      if (cat.id === 'system_trim_caches') {
+        targets.push('__trim_caches__');
+        continue;
+      }
+      const catPaths = cat.allPaths || cat.samplePaths || [];
+      const hasExclusions = catPaths.some((p) => excludedPaths.has(p));
+      if (!hasExclusions) {
+        if (cat.id === 'thumbnails') targets.push('__thumbnails__');
+        else if (cat.id === 'empty_dirs') targets.push('__empty_dirs__');
+        else if (cat.id === 'temp_logs') targets.push('__temp_logs__');
+        else targets.push(...catPaths);
+      } else {
+        targets.push(...catPaths.filter((p) => !excludedPaths.has(p)));
+      }
     }
     return targets;
   };
@@ -76,6 +111,14 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
     if (!serial) return;
     const targets = buildTargets();
     if (targets.length === 0) return;
+
+    try {
+      const ov = await api.getDeviceOverview(serial);
+      setFreeBeforeBytes(ov.overview.storage.freeBytes ?? null);
+      setFreeAfterBytes(null);
+    } catch {
+      // ignore snapshot failure
+    }
 
     await api.enqueueOperation({
       title: `Limpeza em massa (${selectedItems.length} categoria(s))`,
@@ -88,6 +131,8 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
     setConfirmOpen(false);
     onJobEnqueued();
   };
+
+  const previewTargets = buildTargets();
 
   if (!serial) {
     return (
@@ -108,13 +153,13 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
               Diferenciação Segura: Limpeza de Cache vs. Exclusão Integral de Dados
             </div>
             <p className="text-slate-400">
-              Esta central remove exclusivamente caches gerenciados (<span className="font-mono">pm trim-caches</span>), miniaturas e arquivos temporários residuais (<span className="font-mono">.tmp/.log/.bak</span>). Contas, bancos de dados e logins de aplicativos NÃO são tocados aqui (para apagar dados completos de um app específico, utilize a opção explícita no Gerenciador de Aplicativos).
+              Esta central remove exclusivamente caches gerenciados (<span className="font-mono">pm trim-caches</span>), miniaturas, arquivos temporários (<span className="font-mono">.tmp/.log/.bak</span>) e APKs residuais no perfil ID {userId}. Contas, bancos de dados e logins de aplicativos NÃO são tocados aqui.
             </p>
           </div>
         </div>
         <button
           type="button"
-          onClick={scan}
+          onClick={() => void scan()}
           disabled={loading}
           className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#181B2A] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-[#22263A]"
         >
@@ -123,10 +168,43 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
         </button>
       </div>
 
+      {/* Free space before vs after delta */}
+      {freeBeforeBytes !== null && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.07] bg-[#121420] px-4 py-3 text-xs">
+          <div className="flex items-center gap-2 text-slate-300">
+            <HardDrive className="h-4 w-4 text-sky-400" />
+            <span>Espaço livre ({freeAfterBytes !== null ? 'Antes vs Depois' : 'Leitura atual'}):</span>
+            <strong className="font-mono text-white">{formatBytes(freeBeforeBytes)}</strong>
+            {freeAfterBytes !== null && (
+              <>
+                <span className="text-slate-500">→</span>
+                <strong className="font-mono text-emerald-300">{formatBytes(freeAfterBytes)}</strong>
+                <span
+                  className={`font-mono font-semibold ${
+                    freeAfterBytes - freeBeforeBytes >= 0 ? 'text-emerald-400' : 'text-amber-300'
+                  }`}
+                >
+                  ({freeAfterBytes - freeBeforeBytes >= 0 ? '+' : ''}
+                  {formatBytes(Math.abs(freeAfterBytes - freeBeforeBytes))})
+                </span>
+              </>
+            )}
+          </div>
+          {excludedPaths.size > 0 && (
+            <span className="font-mono text-amber-300">
+              {excludedPaths.size} caminho(s) protegido(s) manualmente nesta sessão
+            </span>
+          )}
+        </div>
+      )}
+
       {/* Category cards */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         {categories.map((cat) => {
           const checked = selectedIds.has(cat.id);
+          const paths = cat.allPaths || cat.samplePaths || [];
+          const excludedInCat = paths.filter((p) => excludedPaths.has(p)).length;
+          const isExpanded = expandedCatId === cat.id;
           return (
             <div
               key={cat.id}
@@ -147,6 +225,9 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                   <div>
                     <div className="text-sm font-semibold text-white">{cat.label}</div>
                     <div className="text-xs text-slate-400 mt-1">{cat.description}</div>
+                    {cat.note && (
+                      <div className="text-[11px] text-amber-300 mt-1">{cat.note}</div>
+                    )}
                     <div className="text-[11px] font-mono text-slate-500 mt-2">
                       Escopo: {cat.pathOrScope}
                     </div>
@@ -158,21 +239,58 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
                     {cat.id === 'system_trim_caches' ? 'Automático' : formatBytes(cat.estimatedBytes)}
                   </div>
                   <div className="text-[11px] text-slate-500 tabular-nums mt-0.5">
-                    {cat.itemCount} item(ns)
+                    {cat.itemCount} item(ns){excludedInCat > 0 ? ` (-${excludedInCat} proteg.)` : ''}
                   </div>
                 </div>
               </div>
 
-              {cat.samplePaths.length > 0 && (
-                <div className="mt-3 rounded-xl bg-[#0B0C14] p-2.5 max-h-24 overflow-y-auto font-mono text-[11px] text-slate-400 space-y-0.5">
-                  {cat.samplePaths.slice(0, 6).map((p) => (
-                    <div key={p} className="truncate">
-                      {p}
+              {paths.length > 0 && (
+                <div className="mt-3 space-y-2">
+                  <button
+                    type="button"
+                    onClick={() => setExpandedCatId(isExpanded ? null : cat.id)}
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-300 hover:text-sky-200"
+                  >
+                    {isExpanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                    {isExpanded
+                      ? 'Recolher prévia e exclusões'
+                      : `Pré-visualizar e excluir itens específicos (${paths.length})`}
+                  </button>
+
+                  {isExpanded ? (
+                    <div className="rounded-xl bg-[#0B0C14] p-2.5 max-h-48 overflow-y-auto space-y-1 font-mono text-[11px]">
+                      {paths.slice(0, 150).map((p) => {
+                        const keep = !excludedPaths.has(p);
+                        return (
+                          <label key={p} className="flex items-center gap-2 text-slate-300 cursor-pointer py-0.5">
+                            <input
+                              type="checkbox"
+                              checked={keep}
+                              onChange={() => toggleExcludedPath(p)}
+                              className="rounded border-white/20 accent-violet-600 shrink-0"
+                            />
+                            <span className={`truncate ${keep ? '' : 'line-through text-slate-500'}`}>{p}</span>
+                          </label>
+                        );
+                      })}
+                      {paths.length > 150 && (
+                        <div className="text-slate-500 pt-1">
+                          Exibindo os primeiros 150 caminhos de {paths.length}.
+                        </div>
+                      )}
                     </div>
-                  ))}
-                  {cat.itemCount > 6 && (
-                    <div className="text-slate-500">
-                      ... +{cat.itemCount - 6} item(ns) neste escopo{cat.truncated ? ' (lista detalhada truncada na prévia)' : ''}
+                  ) : (
+                    <div className="rounded-xl bg-[#0B0C14] p-2.5 max-h-24 overflow-y-auto font-mono text-[11px] text-slate-400 space-y-0.5">
+                      {cat.samplePaths.slice(0, 4).map((p) => (
+                        <div key={p} className="truncate">
+                          {p}
+                        </div>
+                      ))}
+                      {cat.itemCount > 4 && (
+                        <div className="text-slate-500">
+                          ... +{cat.itemCount - 4} item(ns){cat.truncated ? ' (lista truncada)' : ''}
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
@@ -194,7 +312,7 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
 
         <button
           type="button"
-          disabled={selectedItems.length === 0 || loading}
+          disabled={previewTargets.length === 0 || loading}
           onClick={() => setConfirmOpen(true)}
           className="inline-flex items-center gap-2 rounded-xl bg-violet-600 px-5 py-2.5 text-xs font-semibold text-white hover:bg-violet-500 disabled:opacity-40 transition-colors"
         >
@@ -206,10 +324,10 @@ export const CleanerView: React.FC<CleanerViewProps> = ({
       <ConfirmBatchModal
         open={confirmOpen}
         title="Confirmar limpeza em massa"
-        description="As categorias marcadas serão limpas em lote na fila assíncrona. Caches serão recriados naturalmente conforme necessário; arquivos temporários e miniaturas selecionadas serão removidos."
+        description="As categorias/caminhos confirmados serão limpos em lote na fila assíncrona. Itens desmarcados manualmente serão preservados."
         deviceSerial={serial}
         userId={userId}
-        targets={selectedItems.map((i) => `${i.label} (${i.itemCount} item(ns))`)}
+        targets={previewTargets.slice(0, 60)}
         destructive={selectedItems.some((c) => c.type !== 'cache')}
         confirmLabel="Iniciar Limpeza"
         onCancel={() => setConfirmOpen(false)}

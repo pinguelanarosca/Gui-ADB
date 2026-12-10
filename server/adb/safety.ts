@@ -186,40 +186,57 @@ export function normalizeAndroidPath(rawPath: string): PathValidationResult {
   return { ok: true, path: normalized };
 }
 
-export function canonicalizeAndroidStorageAlias(normalizedPath: string): string {
+export function getUserStorageBase(userId = 0): string {
+  const uid = Number.isInteger(userId) && userId >= 0 ? userId : 0;
+  return uid === 0 ? '/sdcard' : `/storage/emulated/${uid}`;
+}
+
+export function canonicalizeAndroidStorageAlias(normalizedPath: string, userId = 0): string {
+  const uid = Number.isInteger(userId) && userId >= 0 ? userId : 0;
   if (normalizedPath === '/sdcard' || normalizedPath === '/mnt/sdcard' || normalizedPath === '/storage/self/primary') {
-    return '/storage/emulated/0';
+    return `/storage/emulated/${uid}`;
   }
   if (normalizedPath.startsWith('/sdcard/')) {
-    return `/storage/emulated/0/${normalizedPath.slice('/sdcard/'.length)}`;
+    return `/storage/emulated/${uid}/${normalizedPath.slice('/sdcard/'.length)}`;
   }
   if (normalizedPath.startsWith('/mnt/sdcard/')) {
-    return `/storage/emulated/0/${normalizedPath.slice('/mnt/sdcard/'.length)}`;
+    return `/storage/emulated/${uid}/${normalizedPath.slice('/mnt/sdcard/'.length)}`;
   }
   if (normalizedPath.startsWith('/storage/self/primary/')) {
-    return `/storage/emulated/0/${normalizedPath.slice('/storage/self/primary/'.length)}`;
+    return `/storage/emulated/${uid}/${normalizedPath.slice('/storage/self/primary/'.length)}`;
   }
+
   const mntUserPrimary = normalizedPath.match(/^\/mnt\/user\/(\d+)\/primary(?:\/(.*))?$/);
   if (mntUserPrimary) {
-    const uid = mntUserPrimary[1];
+    const aliasUid = mntUserPrimary[1];
     const rest = mntUserPrimary[2];
-    return rest ? `/storage/emulated/${uid}/${rest}` : `/storage/emulated/${uid}`;
+    return rest ? `/storage/emulated/${aliasUid}/${rest}` : `/storage/emulated/${aliasUid}`;
   }
+
+  const mntEmulatedAlias = normalizedPath.match(
+    /^\/mnt\/(?:user|pass_through|androidwritable|installer)\/(\d+)\/emulated\/(\d+)(?:\/(.*))?$/,
+  );
+  if (mntEmulatedAlias) {
+    const emulatedUid = mntEmulatedAlias[2];
+    const rest = mntEmulatedAlias[3];
+    return rest ? `/storage/emulated/${emulatedUid}/${rest}` : `/storage/emulated/${emulatedUid}`;
+  }
+
   return normalizedPath;
 }
 
-export function validateSafeAndroidPath(rawPath: string): PathValidationResult {
+export function validateSafeAndroidPath(rawPath: string, userId = 0): PathValidationResult {
   const norm = normalizeAndroidPath(rawPath);
   if (!norm.ok) return norm;
   return {
     ok: true,
     path: norm.path,
-    canonicalPath: canonicalizeAndroidStorageAlias(norm.path),
+    canonicalPath: canonicalizeAndroidStorageAlias(norm.path, userId),
   };
 }
 
-export function isSafeAndroidPath(androidPath: string): boolean {
-  return validateSafeAndroidPath(androidPath).ok;
+export function isSafeAndroidPath(androidPath: string, userId = 0): boolean {
+  return validateSafeAndroidPath(androidPath, userId).ok;
 }
 
 export function isSafeUserName(name: string): boolean {
@@ -228,12 +245,12 @@ export function isSafeUserName(name: string): boolean {
   return /^[a-zA-Z0-9À-ÿ _.-]+$/.test(trimmed);
 }
 
-export function validateDestructiveAndroidPath(rawPath: string): PathValidationResult {
-  const checked = validateSafeAndroidPath(rawPath);
+export function validateDestructiveAndroidPath(rawPath: string, userId = 0): PathValidationResult {
+  const checked = validateSafeAndroidPath(rawPath, userId);
   if (!checked.ok) return checked;
 
   const normalized = checked.path;
-  const canonical = checked.canonicalPath || canonicalizeAndroidStorageAlias(normalized);
+  const canonical = checked.canonicalPath || canonicalizeAndroidStorageAlias(normalized, userId);
 
   for (const sysPrefix of PROTECTED_SYSTEM_PREFIXES) {
     if (
@@ -257,8 +274,12 @@ export function validateDestructiveAndroidPath(rawPath: string): PathValidationR
     '/storage',
     '/storage/self',
     '/storage/emulated',
+    '/storage/enc_emulated',
     '/mnt/user',
     '/mnt/media_rw',
+    '/mnt/pass_through',
+    '/mnt/androidwritable',
+    '/mnt/installer',
   ]);
   if (protectedExactRoots.has(normalized) || protectedExactRoots.has(canonical)) {
     return {
@@ -266,6 +287,20 @@ export function validateDestructiveAndroidPath(rawPath: string): PathValidationR
       path: normalized,
       canonicalPath: canonical,
       reason: 'Raiz de sistema ou de armazenamento protegida contra exclusão.',
+    };
+  }
+
+  if (
+    canonical.startsWith('/mnt/user/') ||
+    canonical.startsWith('/mnt/pass_through/') ||
+    canonical.startsWith('/mnt/androidwritable/') ||
+    canonical.startsWith('/mnt/installer/')
+  ) {
+    return {
+      ok: false,
+      path: normalized,
+      canonicalPath: canonical,
+      reason: 'Raiz de montagem multiusuário protegida contra alteração destrutiva.',
     };
   }
 
@@ -304,7 +339,7 @@ export function validateDestructiveAndroidPath(rawPath: string): PathValidationR
   if (storageVolMatch) {
     const volId = storageVolMatch[1];
     const rest = storageVolMatch[2] || '';
-    if (volId === 'self' || volId === 'emulated' || !rest) {
+    if (volId === 'self' || volId === 'emulated' || volId === 'enc_emulated' || !rest) {
       return {
         ok: false,
         path: normalized,
@@ -337,8 +372,8 @@ export function validateDestructiveAndroidPath(rawPath: string): PathValidationR
   };
 }
 
-export function isSafeCleanPath(androidPath: string): boolean {
-  return validateDestructiveAndroidPath(androidPath).ok;
+export function isSafeCleanPath(androidPath: string, userId = 0): boolean {
+  return validateDestructiveAndroidPath(androidPath, userId).ok;
 }
 
 /**

@@ -37,7 +37,10 @@ class HttpMockAdbRunner extends AdbRunner {
     ];
   }
 
-  override async runDeviceAdb(_serial: string, args: string[]): Promise<ExecResult> {
+  recordedDeviceAdbCalls: Array<{ serial: string; args: string[] }> = [];
+
+  override async runDeviceAdb(serial: string, args: string[]): Promise<ExecResult> {
+    this.recordedDeviceAdbCalls.push({ serial, args: [...args] });
     if (args[0] === 'install' || args[0] === 'install-multiple') {
       return { exitCode: 0, stdout: 'Success', stderr: '' };
     }
@@ -253,4 +256,149 @@ test('API HTTP: /api/health, bloqueio Host/CSRF/CORS, validação estrita, uploa
     method: 'DELETE',
   });
   assert.equal(delRes.status, 200);
+
+  // 10. Multi-APK: install-independent enqueues job & keeps uploadDir clean
+  const indForm = new FormData();
+  indForm.append('apks', new Blob(['apk-a'], { type: 'application/vnd.android.package-archive' }), 'appA.apk');
+  indForm.append('apks', new Blob(['apk-b'], { type: 'application/vnd.android.package-archive' }), 'appB.apk');
+  indForm.append('userId', '0');
+  const indRes = await fetch(`${baseUrl}/api/devices/DEV123/apps/install-independent`, {
+    method: 'POST',
+    body: indForm,
+  });
+  assert.equal(indRes.status, 200);
+  const indJson = (await indRes.json()) as { job: { id: string; totalItems: number; queuedItems?: Array<{ itemId: string }> } };
+  assert.equal(indJson.job.totalItems, 2);
+  await opQueue.waitUntilIdle();
+  assert.equal(fs.readdirSync(uploadDir).length, 0);
+
+  // 11. Multi-APK: install-multiple rejects arbitrary multi-APKs and orders base.apk before splits
+  const badMultiForm = new FormData();
+  badMultiForm.append('apks', new Blob(['a']), 'app1.apk');
+  badMultiForm.append('apks', new Blob(['b']), 'app2.apk');
+  const badMultiRes = await fetch(`${baseUrl}/api/devices/DEV123/apps/install-multiple`, {
+    method: 'POST',
+    body: badMultiForm,
+  });
+  assert.equal(badMultiRes.status, 400);
+
+  adb.recordedDeviceAdbCalls = [];
+  const goodSplitForm = new FormData();
+  goodSplitForm.append('apks', new Blob(['split-arm']), 'split_config.arm64_v8a.apk');
+  goodSplitForm.append('apks', new Blob(['base']), 'base.apk');
+  const goodSplitRes = await fetch(`${baseUrl}/api/devices/DEV123/apps/install-multiple`, {
+    method: 'POST',
+    body: goodSplitForm,
+  });
+  assert.equal(goodSplitRes.status, 200);
+  const goodSplitJson = (await goodSplitRes.json()) as { ok: boolean; baseApk: string; splitCount: number };
+  assert.equal(goodSplitJson.ok, true);
+  assert.equal(goodSplitJson.baseApk, 'base.apk');
+  assert.equal(goodSplitJson.splitCount, 1);
+  const installMultipleCall = adb.recordedDeviceAdbCalls.find((c) => c.args[0] === 'install-multiple');
+  assert.ok(installMultipleCall);
+  assert.equal(fs.readdirSync(uploadDir).length, 0);
+
+  // 12. Selective retry via itemIds & destructive unknown_result guard via HTTP
+  store.addOperationJob({
+    id: 'http-unknown-job',
+    title: 'Delete interrupted',
+    type: 'file_delete',
+    deviceSerial: 'DEV123',
+    userId: 0,
+    destructive: true,
+    status: 'failed',
+    progress: 0,
+    totalItems: 1,
+    completedItems: 0,
+    createdAt: new Date().toISOString(),
+    queuedItems: [{ itemId: 'u-item-1', target: '/sdcard/Download/unknown.tmp' }],
+    results: [
+      {
+        itemId: 'u-item-1',
+        target: '/sdcard/Download/unknown.tmp',
+        success: false,
+        resultStatus: 'unknown_result',
+        message: 'Timeout',
+      },
+    ],
+    reversibleCount: 0,
+  });
+
+  const blockedRetryRes = await fetch(`${baseUrl}/api/operations/http-unknown-job/retry`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ itemIds: ['u-item-1'], onlyFailed: true }),
+  });
+  assert.equal(blockedRetryRes.status, 400);
+
+  const allowedRetryRes = await fetch(`${baseUrl}/api/operations/http-unknown-job/retry`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ itemIds: ['u-item-1'], onlyFailed: true, includeUnknownResult: true }),
+  });
+  assert.equal(allowedRetryRes.status, 200);
+  await opQueue.waitUntilIdle();
+
+  // 13. Open app settings, power keyevent, and scrcpy capabilities
+  const openSettingsRes = await fetch(`${baseUrl}/api/devices/DEV123/apps/com.example.app/open-settings`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ userId: 0 }),
+  });
+  assert.equal(openSettingsRes.status, 200);
+
+  const wakeRes = await fetch(`${baseUrl}/api/devices/DEV123/power/keyevent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'wakeup' }),
+  });
+  assert.equal(wakeRes.status, 200);
+
+  const badPowerRes = await fetch(`${baseUrl}/api/devices/DEV123/power/keyevent`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'invalid_action' }),
+  });
+  assert.equal(badPowerRes.status, 400);
+
+  const scrcpyCapsRes = await fetch(`${baseUrl}/api/scrcpy/capabilities`);
+  assert.equal(scrcpyCapsRes.status, 200);
+  const scrcpyCapsJson = (await scrcpyCapsRes.json()) as { capabilities: { orientationFlag: string } };
+  assert.ok(['orientation', 'lock-video-orientation'].includes(scrcpyCapsJson.capabilities.orientationFlag));
+
+  // 14. Exported APKs library list & reinstall queue
+  const exportedPkgDir = path.join(exportDir, 'apks', 'com.example.exported');
+  fs.mkdirSync(exportedPkgDir, { recursive: true });
+  fs.writeFileSync(path.join(exportedPkgDir, 'base.apk'), 'fake-base-apk');
+
+  const exportedRes = await fetch(`${baseUrl}/api/apps/exported`);
+  assert.equal(exportedRes.status, 200);
+  const exportedJson = (await exportedRes.json()) as { exported: Array<{ packageName: string; files: string[] }> };
+  assert.equal(exportedJson.exported.length, 1);
+  assert.equal(exportedJson.exported[0].packageName, 'com.example.exported');
+
+  const reinstallRes = await fetch(`${baseUrl}/api/devices/DEV123/apps/reinstall-exported`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ packages: ['com.example.exported'], userId: 0 }),
+  });
+  assert.equal(reinstallRes.status, 200);
+  await opQueue.waitUntilIdle();
+
+  // 15. Settings snapshot content endpoint + traversal guard + sidecar manifest cleanup on delete
+  const snapRes = await fetch(`${baseUrl}/api/devices/DEV123/backup/settings-export`, { method: 'POST' });
+  assert.equal(snapRes.status, 200);
+  const snapData = (await snapRes.json()) as { fileName: string };
+  const snapContentRes = await fetch(`${baseUrl}/api/backups/${encodeURIComponent(snapData.fileName)}/settings-content`);
+  assert.equal(snapContentRes.status, 200);
+  const snapContent = (await snapContentRes.json()) as { settings: { global: Record<string, string> } };
+  assert.equal(snapContent.settings.global.window_animation_scale, '0.5');
+
+  const badSnapContent = await fetch(`${baseUrl}/api/backups/not-json.ab/settings-content`);
+  assert.equal(badSnapContent.status, 400);
+
+  const delSnapRes = await fetch(`${baseUrl}/api/backups/${encodeURIComponent(snapData.fileName)}`, { method: 'DELETE' });
+  assert.equal(delSnapRes.status, 200);
+  assert.equal(fs.existsSync(path.join(exportDir, 'backups', '.manifests', `${snapData.fileName}.json`)), false);
 });

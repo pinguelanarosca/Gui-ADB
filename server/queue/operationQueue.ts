@@ -1,8 +1,10 @@
 import { EventEmitter } from 'events';
 import path from 'path';
 import fs from 'fs';
+import { formatApkInstallError } from '../adb/apkSplit';
 import { AdbRunner } from '../adb/runner';
 import {
+  getUserStorageBase,
   isEssentialPackage,
   isSafeCleanPath,
   isValidPackageName,
@@ -10,7 +12,7 @@ import {
   quotePosixShellArg,
 } from '../adb/safety';
 import { LocalStore } from '../storage';
-import { OperationItemResult, OperationJob, OperationType } from '../types';
+import { OperationItemResult, OperationJob, OperationQueuedItem, OperationResultStatus, OperationType } from '../types';
 
 export interface EnqueueJobRequest {
   title: string;
@@ -18,10 +20,18 @@ export interface EnqueueJobRequest {
   deviceSerial: string;
   userId?: number;
   destructive?: boolean;
+  retriedFromJobId?: string;
   items: Array<{
+    itemId?: string;
     target: string;
     params?: Record<string, unknown>;
   }>;
+}
+
+export interface RetryJobOptions {
+  onlyFailed?: boolean;
+  itemIds?: string[];
+  includeUnknownResult?: boolean;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -36,6 +46,28 @@ function isDeviceDisconnectError(stderr: string, stdout: string): boolean {
   );
 }
 
+function isContainedInDir(baseDir: string, targetPath: string): boolean {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedTarget = path.resolve(targetPath);
+  return resolvedTarget.startsWith(resolvedBase + path.sep);
+}
+
+function removeStagedFileSafely(stagedRoot: string, filePath: string): void {
+  if (!filePath || !isContainedInDir(stagedRoot, filePath)) return;
+  try {
+    fs.rmSync(filePath, { force: true });
+    const parent = path.dirname(filePath);
+    if (parent !== path.resolve(stagedRoot) && isContainedInDir(stagedRoot, parent)) {
+      const remaining = fs.readdirSync(parent);
+      if (remaining.length === 0) {
+        fs.rmdirSync(parent);
+      }
+    }
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
 export class OperationQueue extends EventEmitter {
   private queue: OperationJob[] = [];
   private activeJob: OperationJob | null = null;
@@ -43,12 +75,15 @@ export class OperationQueue extends EventEmitter {
   private processing = false;
   private paused = false;
   private idleResolvers: Array<() => void> = [];
+  private stagedApkDir: string;
 
   constructor(
     private adb: AdbRunner,
     private store: LocalStore,
+    stagedApkDir?: string,
   ) {
     super();
+    this.stagedApkDir = path.resolve(stagedApkDir || path.join(this.store.getDataDirectory(), 'staged-apks'));
     this.reconcileInterruptedJobs();
   }
 
@@ -57,12 +92,42 @@ export class OperationQueue extends EventEmitter {
     const now = new Date().toISOString();
     for (const job of history) {
       if (job.status === 'running' || job.status === 'pending') {
+        const queuedItems = (job.queuedItems || []).map((item, idx) => ({
+          itemId: item.itemId || `${job.id}-item-${idx}`,
+          target: item.target,
+          params: item.params,
+        }));
+
+        const results: OperationItemResult[] = (job.results || []).map((r, idx) => ({
+          ...r,
+          itemId: r.itemId || queuedItems[idx]?.itemId || `${job.id}-item-${idx}`,
+          resultStatus: r.resultStatus || (r.success ? 'success' : 'confirmed_failure'),
+        }));
+
+        const executedCount = results.length;
+        for (let idx = executedCount; idx < queuedItems.length; idx++) {
+          const isInFlight = job.status === 'running' && idx === executedCount;
+          results.push({
+            itemId: queuedItems[idx].itemId,
+            target: queuedItems[idx].target,
+            success: false,
+            resultStatus: isInFlight ? 'unknown_result' : 'unexecuted',
+            message: isInFlight
+              ? 'Execução interrompida por reinicialização ou queda do servidor; resultado no dispositivo é desconhecido.'
+              : 'Não executado devido à interrupção do servidor antes deste item.',
+          });
+        }
+
+        const hasSuccess = results.some((r) => r.success);
         this.store.updateOperationJob({
           ...job,
-          status: 'failed',
+          queuedItems,
+          results,
+          status: hasSuccess ? 'partial' : 'failed',
           currentTarget: undefined,
           finishedAt: now,
-          error: 'Interrompido por reinicialização ou falha do servidor (use Reexecutar falhos).',
+          error:
+            'Interrompido por reinicialização ou falha do servidor (verifique itens com resultado desconhecido ou não executados antes de reexecutar).',
         });
       }
     }
@@ -127,7 +192,12 @@ export class OperationQueue extends EventEmitter {
 
   enqueue(req: EnqueueJobRequest): OperationJob {
     const id = `op-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    const persistedItems = req.items.slice(0, 5000);
+    const normalizedItems: OperationQueuedItem[] = req.items.slice(0, 5000).map((item, idx) => ({
+      itemId: item.itemId || `${id}-item-${idx}`,
+      target: item.target,
+      params: item.params,
+    }));
+
     const job: OperationJob = {
       id,
       title: req.title,
@@ -137,16 +207,16 @@ export class OperationQueue extends EventEmitter {
       destructive: Boolean(req.destructive),
       status: 'pending',
       progress: 0,
-      totalItems: req.items.length,
+      totalItems: normalizedItems.length,
       completedItems: 0,
       createdAt: new Date().toISOString(),
       results: [],
       reversibleCount: 0,
-      queuedItems: persistedItems,
+      retriedFromJobId: req.retriedFromJobId,
+      queuedItems: normalizedItems,
     };
 
-    // Attach internal execution items map
-    (job as OperationJob & { _items?: EnqueueJobRequest['items'] })._items = req.items;
+    (job as OperationJob & { _items?: OperationQueuedItem[] })._items = normalizedItems;
 
     this.queue.push(job);
     this.store.addOperationJob(this.stripInternal(job));
@@ -156,7 +226,7 @@ export class OperationQueue extends EventEmitter {
     return this.stripInternal(job);
   }
 
-  retryJob(jobId: string, onlyFailed = true): OperationJob {
+  retryJob(jobId: string, optsOrOnlyFailed: boolean | RetryJobOptions = true): OperationJob {
     const existing = this.store.getOperationJob(jobId);
     if (!existing) {
       throw new Error('Operação não encontrada no histórico.');
@@ -166,12 +236,70 @@ export class OperationQueue extends EventEmitter {
       throw new Error('Os itens originais desta operação não estão disponíveis para reexecução.');
     }
 
-    let itemsToRetry = storedItems;
-    if (onlyFailed && existing.results.length > 0) {
-      const succeededTargets = new Set(existing.results.filter((r) => r.success).map((r) => r.target));
-      const failedOnly = storedItems.filter((item) => !succeededTargets.has(item.target));
-      if (failedOnly.length > 0) {
-        itemsToRetry = failedOnly;
+    const opts: RetryJobOptions =
+      typeof optsOrOnlyFailed === 'boolean' ? { onlyFailed: optsOrOnlyFailed } : optsOrOnlyFailed || {};
+
+    const hasExplicitSelection = Array.isArray(opts.itemIds) && opts.itemIds.length > 0;
+    const onlyFailed = opts.onlyFailed !== undefined ? opts.onlyFailed : !hasExplicitSelection;
+    const includeUnknownResult = Boolean(opts.includeUnknownResult);
+
+    const queuedWithIds = storedItems.map((item, idx) => ({
+      itemId: item.itemId || `${existing.id}-legacy-${idx}`,
+      target: item.target,
+      params: item.params,
+    }));
+
+    const resultByItemId = new Map<string, OperationItemResult>();
+    const results = existing.results || [];
+    for (let idx = 0; idx < results.length; idx++) {
+      const r = results[idx];
+      const key = r.itemId || queuedWithIds[idx]?.itemId;
+      if (key && !resultByItemId.has(key)) {
+        resultByItemId.set(key, r);
+      }
+    }
+
+    const getStatusFor = (itemId: string): OperationResultStatus | null => {
+      const r = resultByItemId.get(itemId);
+      if (!r) return null;
+      return r.resultStatus || (r.success ? 'success' : 'confirmed_failure');
+    };
+
+    let candidateItems = queuedWithIds;
+    if (hasExplicitSelection) {
+      const selectedSet = new Set(opts.itemIds);
+      candidateItems = queuedWithIds.filter((item) => selectedSet.has(item.itemId));
+      if (candidateItems.length === 0) {
+        throw new Error('Nenhum dos itens selecionados foi encontrado nesta operação.');
+      }
+    }
+
+    if (onlyFailed) {
+      candidateItems = candidateItems.filter((item) => {
+        const st = getStatusFor(item.itemId);
+        return st !== 'success';
+      });
+    }
+
+    if (candidateItems.length === 0) {
+      throw new Error('Não há itens elegíveis para reexecução: todos os alvos selecionados já foram concluídos com sucesso.');
+    }
+
+    if (existing.destructive && !includeUnknownResult) {
+      const unknownItems = candidateItems.filter((item) => getStatusFor(item.itemId) === 'unknown_result');
+      if (unknownItems.length > 0) {
+        if (hasExplicitSelection) {
+          throw new Error(
+            'A seleção contém itens destrutivos com resultado desconhecido. Confirme explicitamente antes de reexecutar.',
+          );
+        }
+        const safeItems = candidateItems.filter((item) => getStatusFor(item.itemId) !== 'unknown_result');
+        if (safeItems.length === 0) {
+          throw new Error(
+            'Os únicos itens pendentes são destrutivos com resultado desconhecido. Use a confirmação explícita para reexecutá-los.',
+          );
+        }
+        candidateItems = safeItems;
       }
     }
 
@@ -181,7 +309,11 @@ export class OperationQueue extends EventEmitter {
       deviceSerial: existing.deviceSerial,
       userId: existing.userId,
       destructive: existing.destructive,
-      items: itemsToRetry,
+      retriedFromJobId: existing.id,
+      items: candidateItems.map((item) => ({
+        target: item.target,
+        params: item.params,
+      })),
     });
   }
 
@@ -189,6 +321,20 @@ export class OperationQueue extends EventEmitter {
     const pendingIdx = this.queue.findIndex((j) => j.id === jobId);
     if (pendingIdx >= 0) {
       const [job] = this.queue.splice(pendingIdx, 1);
+      const internalItems =
+        ((job as OperationJob & { _items?: OperationQueuedItem[] })._items) ||
+        (job.queuedItems || []).map((q, idx) => ({
+          itemId: q.itemId || `${job.id}-item-${idx}`,
+          target: q.target,
+          params: q.params,
+        }));
+      job.results = internalItems.map((it) => ({
+        itemId: it.itemId,
+        target: it.target,
+        success: false,
+        resultStatus: 'unexecuted' as const,
+        message: 'Operação cancelada antes do início da execução.',
+      }));
       job.status = 'cancelled';
       job.finishedAt = new Date().toISOString();
       this.store.updateOperationJob(this.stripInternal(job));
@@ -224,8 +370,13 @@ export class OperationQueue extends EventEmitter {
 
         const job = this.queue.shift()!;
         this.activeJob = job;
-        const internalItems =
-          ((job as OperationJob & { _items?: EnqueueJobRequest['items'] })._items) || job.queuedItems || [];
+        const internalItems: OperationQueuedItem[] =
+          ((job as OperationJob & { _items?: OperationQueuedItem[] })._items) ||
+          (job.queuedItems || []).map((q, idx) => ({
+            itemId: q.itemId || `${job.id}-item-${idx}`,
+            target: q.target,
+            params: q.params,
+          }));
 
         const jobStartedMs = Date.now();
         job.status = 'running';
@@ -242,6 +393,15 @@ export class OperationQueue extends EventEmitter {
           }
 
           if (this.cancelledIds.has(job.id)) {
+            for (let rem = i; rem < internalItems.length; rem++) {
+              job.results.push({
+                itemId: internalItems[rem].itemId,
+                target: internalItems[rem].target,
+                success: false,
+                resultStatus: 'unexecuted',
+                message: 'Operação cancelada antes da execução deste item.',
+              });
+            }
             job.status = 'cancelled';
             break;
           }
@@ -250,7 +410,12 @@ export class OperationQueue extends EventEmitter {
           job.currentTarget = item.target;
           this.emit('job:update', this.stripInternal(job));
 
-          const result = await this.executeItem(job, item.target, item.params || {});
+          const rawResult = await this.executeItem(job, item.target, item.params || {});
+          const result: OperationItemResult = {
+            ...rawResult,
+            itemId: item.itemId,
+            resultStatus: rawResult.resultStatus || (rawResult.success ? 'success' : 'confirmed_failure'),
+          };
           job.results.push(result);
           if (result.reversible) job.reversibleCount++;
           job.completedItems = i + 1;
@@ -269,12 +434,14 @@ export class OperationQueue extends EventEmitter {
             disconnectedError = 'Dispositivo desconectado ou offline durante a execução do lote.';
             for (let rem = i + 1; rem < internalItems.length; rem++) {
               job.results.push({
+                itemId: internalItems[rem].itemId,
                 target: internalItems[rem].target,
                 success: false,
+                resultStatus: 'unexecuted',
                 message: disconnectedError,
               });
             }
-            job.completedItems = internalItems.length;
+            job.completedItems = i + 1;
             job.progress = 100;
             job.estimatedRemainingMs = 0;
             job.error = disconnectedError;
@@ -323,6 +490,59 @@ export class OperationQueue extends EventEmitter {
 
     try {
       switch (job.type) {
+        case 'app_install': {
+          const downgrade = Boolean(params.downgrade);
+          const rawLocalPaths = Array.isArray(params.localPaths)
+            ? params.localPaths.map((p) => String(p)).filter(Boolean)
+            : params.localPath
+              ? [String(params.localPath)]
+              : [];
+
+          const validPaths = rawLocalPaths.filter(
+            (p) => isContainedInDir(this.stagedApkDir, p) && fs.existsSync(p),
+          );
+          if (validPaths.length === 0 || validPaths.length !== rawLocalPaths.length) {
+            return {
+              target,
+              success: false,
+              resultStatus: 'confirmed_failure',
+              message: 'Arquivo(s) APK temporário(s) não encontrado(s) ou indisponível(is) para (re)instalação.',
+            };
+          }
+
+          const isSplit = validPaths.length > 1;
+          const args = [isSplit ? 'install-multiple' : 'install', '-r', '--user', String(userId)];
+          if (downgrade) args.push('-d');
+          args.push(...validPaths);
+
+          const res = await this.adb.runDeviceAdb(serial, args, isSplit ? 180000 : 120000);
+          if (res.timedOut) {
+            return {
+              target,
+              success: false,
+              resultStatus: 'unknown_result',
+              message: 'Timeout durante instalação ADB; resultado no dispositivo é desconhecido.',
+              stdout: res.stdout,
+              stderr: res.stderr,
+            };
+          }
+          const ok = res.exitCode === 0 && res.stdout.includes('Success');
+          if (ok) {
+            for (const vp of validPaths) {
+              removeStagedFileSafely(this.stagedApkDir, vp);
+            }
+          }
+          return {
+            target,
+            success: ok,
+            resultStatus: ok ? 'success' : 'confirmed_failure',
+            message: ok
+              ? `APK${isSplit ? ` (${validPaths.length} splits)` : ''} instalado com sucesso para usuário ${userId}`
+              : formatApkInstallError(res.stdout || res.stderr),
+            stdout: res.stdout,
+            stderr: res.stderr,
+          };
+        }
         case 'app_uninstall': {
           if (!isValidPackageName(target)) {
             return { target, success: false, message: 'Nome de pacote inválido.' };
@@ -340,10 +560,21 @@ export class OperationQueue extends EventEmitter {
           if (keepData) args.push('-k');
           args.push('--user', String(userId), target);
           const res = await this.adb.runShell(serial, args, 20000);
+          if (res.timedOut) {
+            return {
+              target,
+              success: false,
+              resultStatus: 'unknown_result',
+              message: `Timeout ao desinstalar ${target}; estado no usuário ${userId} é desconhecido.`,
+              stdout: res.stdout,
+              stderr: res.stderr,
+            };
+          }
           const ok = res.exitCode === 0 && !res.stdout.includes('Failure');
           return {
             target,
             success: ok,
+            resultStatus: ok ? 'success' : 'confirmed_failure',
             message: ok ? `Desinstalado para usuário ${userId}` : res.stdout || res.stderr || 'Falha ao desinstalar',
             stdout: res.stdout,
             stderr: res.stderr,
@@ -356,21 +587,33 @@ export class OperationQueue extends EventEmitter {
 
         case 'app_disable': {
           if (!isValidPackageName(target)) {
-            return { target, success: false, message: 'Nome de pacote inválido.' };
+            return { target, success: false, resultStatus: 'confirmed_failure', message: 'Nome de pacote inválido.' };
           }
           const essential = isEssentialPackage(target);
           if (settings.protectEssentialPackages && essential.essential) {
             return {
               target,
               success: false,
+              resultStatus: 'confirmed_failure',
               message: `Bloqueado por proteção de componente crítico: ${essential.reason}`,
             };
           }
           const res = await this.adb.runShell(serial, ['pm', 'disable-user', '--user', String(userId), target], 12000);
+          if (res.timedOut) {
+            return {
+              target,
+              success: false,
+              resultStatus: 'unknown_result',
+              message: 'Timeout ao desativar aplicativo; estado no dispositivo desconhecido.',
+              stdout: res.stdout,
+              stderr: res.stderr,
+            };
+          }
           const ok = res.exitCode === 0 && !res.stderr.includes('SecurityException');
           return {
             target,
             success: ok,
+            resultStatus: ok ? 'success' : 'confirmed_failure',
             message: ok ? `Desativado para usuário ${userId}` : res.stderr || res.stdout || 'Falha ao desativar',
             stdout: res.stdout,
             stderr: res.stderr,
@@ -381,13 +624,24 @@ export class OperationQueue extends EventEmitter {
 
         case 'app_enable': {
           if (!isValidPackageName(target)) {
-            return { target, success: false, message: 'Nome de pacote inválido.' };
+            return { target, success: false, resultStatus: 'confirmed_failure', message: 'Nome de pacote inválido.' };
           }
           const res = await this.adb.runShell(serial, ['pm', 'enable', '--user', String(userId), target], 12000);
+          if (res.timedOut) {
+            return {
+              target,
+              success: false,
+              resultStatus: 'unknown_result',
+              message: 'Timeout ao reativar aplicativo; estado no dispositivo desconhecido.',
+              stdout: res.stdout,
+              stderr: res.stderr,
+            };
+          }
           const ok = res.exitCode === 0;
           return {
             target,
             success: ok,
+            resultStatus: ok ? 'success' : 'confirmed_failure',
             message: ok ? `Reativado para usuário ${userId}` : res.stderr || res.stdout || 'Falha ao reativar',
             stdout: res.stdout,
             stderr: res.stderr,
@@ -398,13 +652,24 @@ export class OperationQueue extends EventEmitter {
 
         case 'app_restore': {
           if (!isValidPackageName(target)) {
-            return { target, success: false, message: 'Nome de pacote inválido.' };
+            return { target, success: false, resultStatus: 'confirmed_failure', message: 'Nome de pacote inválido.' };
           }
           const res = await this.adb.runShell(serial, ['cmd', 'package', 'install-existing', '--user', String(userId), target], 15000);
+          if (res.timedOut) {
+            return {
+              target,
+              success: false,
+              resultStatus: 'unknown_result',
+              message: 'Timeout ao restaurar aplicativo; estado no dispositivo desconhecido.',
+              stdout: res.stdout,
+              stderr: res.stderr,
+            };
+          }
           const ok = res.exitCode === 0 && !res.stdout.includes('Failure');
           return {
             target,
             success: ok,
+            resultStatus: ok ? 'success' : 'confirmed_failure',
             message: ok ? `Restaurado para usuário ${userId}` : res.stdout || res.stderr || 'Não foi possível restaurar (app pode não existir mais na partição de sistema)',
             stdout: res.stdout,
             stderr: res.stderr,
@@ -413,7 +678,7 @@ export class OperationQueue extends EventEmitter {
 
         case 'app_export_apk': {
           if (!isValidPackageName(target)) {
-            return { target, success: false, message: 'Nome de pacote inválido.' };
+            return { target, success: false, resultStatus: 'confirmed_failure', message: 'Nome de pacote inválido.' };
           }
           const pathRes = await this.adb.runShell(serial, ['pm', 'path', target], 8000);
           const apkLines = pathRes.stdout
@@ -421,7 +686,7 @@ export class OperationQueue extends EventEmitter {
             .map((l) => l.trim().replace(/^package:/, ''))
             .filter(Boolean);
           if (apkLines.length === 0) {
-            return { target, success: false, message: 'Caminho do APK não encontrado no dispositivo.' };
+            return { target, success: false, resultStatus: 'confirmed_failure', message: 'Caminho do APK não encontrado no dispositivo.' };
           }
           const exportRoot = path.resolve(settings.defaultExportDir, 'apks', target);
           fs.mkdirSync(exportRoot, { recursive: true });
@@ -435,20 +700,32 @@ export class OperationQueue extends EventEmitter {
           return {
             target,
             success: pulled.length > 0,
+            resultStatus: pulled.length > 0 ? 'success' : 'confirmed_failure',
             message: pulled.length > 0 ? `Exportado para ${exportRoot} (${pulled.length} arquivo(s))` : 'Falha ao exportar APK',
           };
         }
 
         case 'app_clear_cache': {
           if (!isValidPackageName(target)) {
-            return { target, success: false, message: 'Nome de pacote inválido.' };
+            return { target, success: false, resultStatus: 'confirmed_failure', message: 'Nome de pacote inválido.' };
           }
-          const extCache = `/sdcard/Android/data/${target}/cache`;
-          const res = await this.adb.runShell(serial, ['rm', '-rf', quotePosixShellArg(extCache)], 10000);
+          const extCache = `${getUserStorageBase(userId)}/Android/data/${target}/cache`;
+          const res = await this.adb.deleteAndroidPath(serial, extCache, userId);
+          if (res.timedOut) {
+            return {
+              target,
+              success: false,
+              resultStatus: 'unknown_result',
+              message: 'Timeout ao limpar cache externo; resultado no dispositivo desconhecido.',
+              stdout: res.stdout,
+              stderr: res.stderr,
+            };
+          }
           const ok = res.exitCode === 0;
           return {
             target,
             success: ok,
+            resultStatus: ok ? 'success' : 'confirmed_failure',
             message: ok
               ? 'Cache externo limpo (dados internos e logins preservados)'
               : res.stderr || 'Sem permissão para acessar cache externo (Android 11+ Scoped Storage)',
@@ -459,21 +736,33 @@ export class OperationQueue extends EventEmitter {
 
         case 'app_clear_data': {
           if (!isValidPackageName(target)) {
-            return { target, success: false, message: 'Nome de pacote inválido.' };
+            return { target, success: false, resultStatus: 'confirmed_failure', message: 'Nome de pacote inválido.' };
           }
           const essential = isEssentialPackage(target);
           if (settings.protectEssentialPackages && essential.essential) {
             return {
               target,
               success: false,
+              resultStatus: 'confirmed_failure',
               message: `Bloqueado: limpar dados de componente crítico (${essential.reason}) pode desestabilizar o sistema.`,
             };
           }
           const res = await this.adb.runShell(serial, ['pm', 'clear', '--user', String(userId), target], 15000);
+          if (res.timedOut) {
+            return {
+              target,
+              success: false,
+              resultStatus: 'unknown_result',
+              message: 'Timeout em pm clear; não é possível confirmar se os dados foram apagados.',
+              stdout: res.stdout,
+              stderr: res.stderr,
+            };
+          }
           const ok = res.exitCode === 0 && res.stdout.includes('Success');
           return {
             target,
             success: ok,
+            resultStatus: ok ? 'success' : 'confirmed_failure',
             message: ok ? `Dados integrais do app limpos (usuário ${userId})` : res.stdout || res.stderr || 'Falha ao limpar dados',
             stdout: res.stdout,
             stderr: res.stderr,
@@ -482,10 +771,21 @@ export class OperationQueue extends EventEmitter {
 
         case 'clean_trim_caches': {
           const res = await this.adb.runShell(serial, ['pm', 'trim-caches', '999999999999'], 20000);
+          if (res.timedOut) {
+            return {
+              target,
+              success: false,
+              resultStatus: 'unknown_result',
+              message: 'Timeout em pm trim-caches; resultado no dispositivo desconhecido.',
+              stdout: res.stdout,
+              stderr: res.stderr,
+            };
+          }
           const ok = res.exitCode === 0;
           return {
             target,
             success: ok,
+            resultStatus: ok ? 'success' : 'confirmed_failure',
             message: ok ? 'Caches temporários liberados pelo Android (pm trim-caches)' : res.stderr || 'Falha no trim-caches',
             stdout: res.stdout,
             stderr: res.stderr,
@@ -493,11 +793,24 @@ export class OperationQueue extends EventEmitter {
         }
 
         case 'clean_paths': {
+          const storageBase = getUserStorageBase(userId);
+          const quotedBase = quotePosixShellArg(storageBase);
           if (target === '__trim_caches__') {
             const res = await this.adb.runShell(serial, ['pm', 'trim-caches', '999999999999'], 20000);
+            if (res.timedOut) {
+              return {
+                target: 'Cache Global (pm trim-caches)',
+                success: false,
+                resultStatus: 'unknown_result',
+                message: 'Timeout em pm trim-caches; resultado desconhecido.',
+                stdout: res.stdout,
+                stderr: res.stderr,
+              };
+            }
             return {
               target: 'Cache Global (pm trim-caches)',
               success: res.exitCode === 0,
+              resultStatus: res.exitCode === 0 ? 'success' : 'confirmed_failure',
               message: res.exitCode === 0 ? 'Cache global reduzido pelo sistema' : res.stderr || 'Falha',
               stdout: res.stdout,
               stderr: res.stderr,
@@ -505,47 +818,72 @@ export class OperationQueue extends EventEmitter {
           }
           if (target === '__thumbnails__') {
             const script =
-              'for d in /sdcard/DCIM/.thumbnails /sdcard/Pictures/.thumbnails; do [ -d "$d" ] && find "$d" -mindepth 1 -maxdepth 3 -delete 2>/dev/null; done; true';
+              `for d in ${quotedBase}/DCIM/.thumbnails ${quotedBase}/Pictures/.thumbnails; do [ -d "$d" ] && find "$d" -mindepth 1 -maxdepth 3 -delete 2>/dev/null; done; true`;
             const res = await this.adb.runShell(serial, ['sh', '-c', quotePosixShellArg(script)], 20000);
             return {
               target: 'Miniaturas (.thumbnails)',
               success: res.exitCode === 0,
-              message: res.exitCode === 0 ? 'Miniaturas em cache removidas' : res.stderr || 'Falha ao limpar miniaturas',
+              resultStatus: res.timedOut ? 'unknown_result' : res.exitCode === 0 ? 'success' : 'confirmed_failure',
+              message: res.timedOut
+                ? 'Timeout ao remover miniaturas; estado parcial desconhecido.'
+                : res.exitCode === 0
+                  ? 'Miniaturas em cache removidas'
+                  : res.stderr || 'Falha ao limpar miniaturas',
               stdout: res.stdout,
               stderr: res.stderr,
             };
           }
           if (target === '__temp_logs__') {
             const script =
-              'find /sdcard -maxdepth 4 -type f \\( -name "*.tmp" -o -name "*.log" -o -name "*.bak" \\) -delete 2>/dev/null; true';
+              `find ${quotedBase} -maxdepth 4 -type f \\( -name "*.tmp" -o -name "*.log" -o -name "*.bak" \\) -delete 2>/dev/null; true`;
             const res = await this.adb.runShell(serial, ['sh', '-c', quotePosixShellArg(script)], 25000);
             return {
               target: 'Arquivos temporários e logs (.tmp/.log/.bak)',
               success: res.exitCode === 0,
-              message: res.exitCode === 0 ? 'Arquivos temporários e logs removidos' : res.stderr || 'Falha ao remover temporários',
+              resultStatus: res.timedOut ? 'unknown_result' : res.exitCode === 0 ? 'success' : 'confirmed_failure',
+              message: res.timedOut
+                ? 'Timeout ao remover temporários; estado parcial desconhecido.'
+                : res.exitCode === 0
+                  ? 'Arquivos temporários e logs removidos'
+                  : res.stderr || 'Falha ao remover temporários',
               stdout: res.stdout,
               stderr: res.stderr,
             };
           }
           if (target === '__empty_dirs__') {
-            const script = 'find /sdcard -maxdepth 3 -type d -empty -delete 2>/dev/null; true';
+            const script = `find ${quotedBase} -maxdepth 3 -type d -empty -delete 2>/dev/null; true`;
             const res = await this.adb.runShell(serial, ['sh', '-c', quotePosixShellArg(script)], 20000);
             return {
               target: 'Pastas vazias',
               success: res.exitCode === 0,
-              message: res.exitCode === 0 ? 'Pastas vazias residuais removidas' : res.stderr || 'Falha ao remover pastas vazias',
+              resultStatus: res.timedOut ? 'unknown_result' : res.exitCode === 0 ? 'success' : 'confirmed_failure',
+              message: res.timedOut
+                ? 'Timeout ao remover pastas vazias; resultado desconhecido.'
+                : res.exitCode === 0
+                  ? 'Pastas vazias residuais removidas'
+                  : res.stderr || 'Falha ao remover pastas vazias',
               stdout: res.stdout,
               stderr: res.stderr,
             };
           }
-          if (!isSafeCleanPath(target)) {
-            return { target, success: false, message: 'Caminho protegido fora do escopo seguro de limpeza.' };
+          if (!isSafeCleanPath(target, userId)) {
+            return {
+              target,
+              success: false,
+              resultStatus: 'confirmed_failure',
+              message: 'Caminho protegido fora do escopo seguro de limpeza.',
+            };
           }
-          const res = await this.adb.deleteAndroidPath(serial, target);
+          const res = await this.adb.deleteAndroidPath(serial, target, userId);
           return {
             target,
             success: res.exitCode === 0,
-            message: res.exitCode === 0 ? 'Arquivo/pasta removido' : res.stderr || 'Falha ao remover',
+            resultStatus: res.timedOut ? 'unknown_result' : res.exitCode === 0 ? 'success' : 'confirmed_failure',
+            message: res.timedOut
+              ? 'Timeout ao excluir caminho; estado no dispositivo é desconhecido.'
+              : res.exitCode === 0
+                ? 'Arquivo/pasta removido'
+                : res.stderr || 'Falha ao remover',
             stdout: res.stdout,
             stderr: res.stderr,
           };
@@ -557,13 +895,24 @@ export class OperationQueue extends EventEmitter {
           const permission = target;
           const grant = job.type === 'permission_grant';
           if (!isValidPackageName(packageName) || !isValidPermissionName(permission)) {
-            return { target, success: false, message: 'Pacote ou permissão inválida.' };
+            return { target, success: false, resultStatus: 'confirmed_failure', message: 'Pacote ou permissão inválida.' };
           }
           const res = await this.adb.setAppPermission(serial, packageName, permission, grant, userId);
+          if (res.timedOut) {
+            return {
+              target: `${packageName} -> ${permission}`,
+              success: false,
+              resultStatus: 'unknown_result',
+              message: 'Timeout ao atualizar permissão; estado no dispositivo desconhecido.',
+              stdout: res.stdout,
+              stderr: res.stderr,
+            };
+          }
           const ok = res.exitCode === 0;
           return {
             target: `${packageName} -> ${permission}`,
             success: ok,
+            resultStatus: ok ? 'success' : 'confirmed_failure',
             message: ok ? (grant ? 'Permissão concedida' : 'Permissão revogada') : res.stderr || res.stdout || 'Permissão não alterável via ADB',
             stdout: res.stdout,
             stderr: res.stderr,
@@ -579,13 +928,18 @@ export class OperationQueue extends EventEmitter {
 
         case 'process_force_stop': {
           if (!isValidPackageName(target)) {
-            return { target, success: false, message: 'Pacote inválido.' };
+            return { target, success: false, resultStatus: 'confirmed_failure', message: 'Pacote inválido.' };
           }
           const res = await this.adb.forceStopApp(serial, target, userId);
           return {
             target,
             success: res.exitCode === 0,
-            message: res.exitCode === 0 ? 'Processo encerrado (force-stop)' : res.stderr || 'Falha ao encerrar',
+            resultStatus: res.timedOut ? 'unknown_result' : res.exitCode === 0 ? 'success' : 'confirmed_failure',
+            message: res.timedOut
+              ? 'Timeout em force-stop; estado do processo desconhecido.'
+              : res.exitCode === 0
+                ? 'Processo encerrado (force-stop)'
+                : res.stderr || 'Falha ao encerrar',
             stdout: res.stdout,
             stderr: res.stderr,
           };
@@ -600,13 +954,14 @@ export class OperationQueue extends EventEmitter {
           if (namespace === 'wm') {
             if (key === 'density') {
               if (value !== 'reset' && !/^\d{2,4}$/.test(value)) {
-                return { target, success: false, message: 'Valor de densidade inválido.' };
+                return { target, success: false, resultStatus: 'confirmed_failure', message: 'Valor de densidade inválido.' };
               }
               const args = value === 'reset' ? ['wm', 'density', 'reset'] : ['wm', 'density', value];
               const res = await this.adb.runShell(serial, args, 8000);
               return {
                 target: 'wm density',
                 success: res.exitCode === 0,
+                resultStatus: res.timedOut ? 'unknown_result' : res.exitCode === 0 ? 'success' : 'confirmed_failure',
                 message: res.exitCode === 0 ? `Densidade ajustada para ${value}` : res.stderr,
                 reversible: res.exitCode === 0,
                 revertPayload: res.exitCode === 0 ? { action: 'wm_reset', params: { key: 'density', previousValue } } : undefined,
@@ -614,13 +969,14 @@ export class OperationQueue extends EventEmitter {
             }
             if (key === 'size') {
               if (value !== 'reset' && !/^\d{3,5}x\d{3,5}$/.test(value)) {
-                return { target, success: false, message: 'Formato de resolução inválido (ex.: 1080x2400).' };
+                return { target, success: false, resultStatus: 'confirmed_failure', message: 'Formato de resolução inválido (ex.: 1080x2400).' };
               }
               const args = value === 'reset' ? ['wm', 'size', 'reset'] : ['wm', 'size', value];
               const res = await this.adb.runShell(serial, args, 8000);
               return {
                 target: 'wm size',
                 success: res.exitCode === 0,
+                resultStatus: res.timedOut ? 'unknown_result' : res.exitCode === 0 ? 'success' : 'confirmed_failure',
                 message: res.exitCode === 0 ? `Resolução ajustada para ${value}` : res.stderr,
                 reversible: res.exitCode === 0,
                 revertPayload: res.exitCode === 0 ? { action: 'wm_reset', params: { key: 'size', previousValue } } : undefined,
@@ -630,13 +986,14 @@ export class OperationQueue extends EventEmitter {
 
           if (namespace === 'uimode' && key === 'night') {
             if (!['yes', 'no', 'auto'].includes(value)) {
-              return { target, success: false, message: 'Modo noturno inválido (use yes, no ou auto).' };
+              return { target, success: false, resultStatus: 'confirmed_failure', message: 'Modo noturno inválido (use yes, no ou auto).' };
             }
             const res = await this.adb.runShell(serial, ['cmd', 'uimode', 'night', value], 8000);
             const ok = res.exitCode === 0;
             return {
               target: 'uimode.night',
               success: ok,
+              resultStatus: res.timedOut ? 'unknown_result' : ok ? 'success' : 'confirmed_failure',
               message: ok ? `Modo noturno ajustado para ${value}` : res.stderr || 'Falha ao alterar modo noturno',
               reversible: ok && previousValue !== null && ['yes', 'no', 'auto'].includes(previousValue),
               revertPayload:
@@ -648,25 +1005,35 @@ export class OperationQueue extends EventEmitter {
 
           if (namespace === 'usb' && key === 'functions') {
             if (!['mtp', 'ptp', 'midi', 'adb', 'none'].includes(value)) {
-              return { target, success: false, message: 'Função USB inválida.' };
+              return { target, success: false, resultStatus: 'confirmed_failure', message: 'Função USB inválida.' };
             }
             const args = value === 'none' ? ['svc', 'usb', 'setFunctions'] : ['svc', 'usb', 'setFunctions', value];
             const res = await this.adb.runShell(serial, args, 10000);
             return {
               target: 'usb.functions',
               success: res.exitCode === 0,
+              resultStatus: res.timedOut ? 'unknown_result' : res.exitCode === 0 ? 'success' : 'confirmed_failure',
               message: res.exitCode === 0 ? `Função USB ajustada para ${value}` : res.stderr || 'Falha ao alterar função USB',
             };
           }
 
           if (!['system', 'secure', 'global'].includes(namespace) || !/^[a-zA-Z0-9_.-]+$/.test(key)) {
-            return { target, success: false, message: 'Namespace ou chave de configuração inválida.' };
+            return { target, success: false, resultStatus: 'confirmed_failure', message: 'Namespace ou chave de configuração inválida.' };
           }
           if (key === 'font_scale') {
             const parsed = Number(value);
             if (!Number.isFinite(parsed) || parsed < 0.7 || parsed > 2.0) {
-              return { target, success: false, message: 'Escala de fonte deve ficar entre 0.7 e 2.0.' };
+              return { target, success: false, resultStatus: 'confirmed_failure', message: 'Escala de fonte deve ficar entre 0.7 e 2.0.' };
             }
+          }
+          if (key === 'screen_brightness') {
+            const parsed = Number(value);
+            if (!Number.isInteger(parsed) || parsed < 0 || parsed > 255) {
+              return { target, success: false, resultStatus: 'confirmed_failure', message: 'Brilho deve ser um inteiro entre 0 e 255.' };
+            }
+          }
+          if ((key === 'screen_brightness_mode' || key === 'accelerometer_rotation') && !['0', '1'].includes(value)) {
+            return { target, success: false, resultStatus: 'confirmed_failure', message: 'Valor deve ser 0 ou 1.' };
           }
           const res = await this.adb.runShell(
             serial,
@@ -677,6 +1044,7 @@ export class OperationQueue extends EventEmitter {
           return {
             target: `${namespace}.${key}`,
             success: ok,
+            resultStatus: res.timedOut ? 'unknown_result' : ok ? 'success' : 'confirmed_failure',
             message: ok ? `Atualizado para "${value}"` : res.stderr || 'Falha ao atualizar configuração',
             reversible: ok && previousValue !== null,
             revertPayload:
@@ -687,14 +1055,24 @@ export class OperationQueue extends EventEmitter {
         }
 
         case 'file_delete': {
-          if (!isSafeCleanPath(target)) {
-            return { target, success: false, message: 'Caminho protegido fora de /sdcard/.' };
+          if (!isSafeCleanPath(target, userId)) {
+            return {
+              target,
+              success: false,
+              resultStatus: 'confirmed_failure',
+              message: 'Caminho protegido fora do escopo seguro de armazenamento.',
+            };
           }
-          const res = await this.adb.deleteAndroidPath(serial, target);
+          const res = await this.adb.deleteAndroidPath(serial, target, userId);
           return {
             target,
             success: res.exitCode === 0,
-            message: res.exitCode === 0 ? 'Arquivo excluído com sucesso' : res.stderr || 'Falha ao excluir arquivo',
+            resultStatus: res.timedOut ? 'unknown_result' : res.exitCode === 0 ? 'success' : 'confirmed_failure',
+            message: res.timedOut
+              ? 'Timeout ao excluir arquivo; não é possível confirmar se o item foi removido.'
+              : res.exitCode === 0
+                ? 'Arquivo excluído com sucesso'
+                : res.stderr || 'Falha ao excluir arquivo',
             stdout: res.stdout,
             stderr: res.stderr,
           };
@@ -702,25 +1080,32 @@ export class OperationQueue extends EventEmitter {
 
         case 'device_reboot': {
           const mode = String(params.mode || 'system');
-          if (!['system', 'bootloader', 'recovery', 'fastboot', 'sideload'].includes(mode)) {
-            return { target, success: false, message: 'Modo de reinicialização inválido.' };
+          if (!['system', 'bootloader', 'recovery', 'fastboot', 'sideload', 'shutdown'].includes(mode)) {
+            return { target, success: false, resultStatus: 'confirmed_failure', message: 'Modo de reinicialização inválido.' };
           }
-          const args = mode === 'system' ? ['reboot'] : ['reboot', mode];
+          const args = mode === 'system' ? ['reboot'] : mode === 'shutdown' ? ['reboot', '-p'] : ['reboot', mode];
           const res = await this.adb.runDeviceAdb(serial, args, 10000);
           return {
-            target: `reboot (${mode})`,
+            target: mode === 'shutdown' ? 'shutdown (reboot -p)' : `reboot (${mode})`,
             success: res.exitCode === 0,
-            message: res.exitCode === 0 ? `Reinicialização (${mode}) enviada` : res.stderr,
+            resultStatus: res.timedOut ? 'unknown_result' : res.exitCode === 0 ? 'success' : 'confirmed_failure',
+            message: res.exitCode === 0 ? `Comando de energia (${mode}) enviado` : res.stderr,
           };
         }
 
         default:
-          return { target, success: false, message: `Tipo de operação não suportado: ${job.type}` };
+          return {
+            target,
+            success: false,
+            resultStatus: 'confirmed_failure',
+            message: `Tipo de operação não suportado: ${job.type}`,
+          };
       }
     } catch (err) {
       return {
         target,
         success: false,
+        resultStatus: 'unknown_result',
         message: err instanceof Error ? err.message : 'Erro inesperado na execução',
       };
     }
@@ -736,8 +1121,10 @@ export class OperationQueue extends EventEmitter {
       throw new Error('Esta operação não possui itens tecnicamente reversíveis.');
     }
 
+    const revId = `rev-${Date.now()}`;
     const revertResults: OperationItemResult[] = [];
-    for (const item of reversibleItems) {
+    for (let idx = 0; idx < reversibleItems.length; idx++) {
+      const item = reversibleItems[idx];
       const payload = item.revertPayload!;
       const p = payload.params;
       let resMsg = '';
@@ -812,8 +1199,10 @@ export class OperationQueue extends EventEmitter {
       }
 
       revertResults.push({
+        itemId: `${revId}-item-${idx}`,
         target: item.target,
         success: ok,
+        resultStatus: ok ? 'success' : 'confirmed_failure',
         message: resMsg,
       });
     }
@@ -822,7 +1211,7 @@ export class OperationQueue extends EventEmitter {
     this.store.updateOperationJob(job);
 
     const revertJobRecord: OperationJob = {
-      id: `rev-${Date.now()}`,
+      id: revId,
       title: `Reversão: ${job.title}`,
       type: 'batch_custom',
       deviceSerial: job.deviceSerial,

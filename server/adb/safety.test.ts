@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  canonicalizeAndroidStorageAlias,
   classifyPackage,
   isEssentialPackage,
   isSafeAndroidPath,
   isSafeCleanPath,
   isSafeUserName,
   isValidPackageName,
+  normalizeAndroidPath,
   parseSafeAdbCommand,
   quotePosixShellArg,
+  validateDestructiveAndroidPath,
 } from './safety';
 
 test('classifyPackage differentiates user, system, and essential critical packages', () => {
@@ -39,6 +42,39 @@ test('isValidPackageName and isSafeCleanPath block traversal and protected roots
   assert.equal(isSafeCleanPath('/sdcard'), false);
   assert.equal(isSafeCleanPath('/system/bin/sh'), false);
   assert.equal(isSafeCleanPath('/sdcard/../data'), false);
+});
+
+test('normalizeAndroidPath, canonicalizeAndroidStorageAlias e validateDestructiveAndroidPath protegem raízes, aliases por userId e preservam nomes legítimos', () => {
+  assert.deepEqual(normalizeAndroidPath('/sdcard//Download/./Relatório Férias (2026)!.pdf'), {
+    ok: true,
+    path: '/sdcard/Download/Relatório Férias (2026)!.pdf',
+  });
+  assert.equal(normalizeAndroidPath('/sdcard/Download/..').ok, false);
+  assert.equal(normalizeAndroidPath('/sdcard\\Download').ok, false);
+
+  // Storage aliases respect userId instead of assuming user 0
+  assert.equal(canonicalizeAndroidStorageAlias('/sdcard/Download/a.txt', 10), '/storage/emulated/10/Download/a.txt');
+  assert.equal(canonicalizeAndroidStorageAlias('/mnt/sdcard/DCIM', 12), '/storage/emulated/12/DCIM');
+  assert.equal(
+    canonicalizeAndroidStorageAlias('/mnt/pass_through/10/emulated/10/Download/doc.pdf', 10),
+    '/storage/emulated/10/Download/doc.pdf',
+  );
+
+  // Protected roots & essential Android folders blocked across aliases and user IDs
+  assert.equal(validateDestructiveAndroidPath('/sdcard', 10).ok, false);
+  assert.equal(validateDestructiveAndroidPath('/storage/emulated/10', 10).ok, false);
+  assert.equal(validateDestructiveAndroidPath('/storage/emulated/10/Android/data', 10).ok, false);
+  assert.equal(validateDestructiveAndroidPath('/mnt/pass_through/0/emulated/0', 0).ok, false);
+  assert.equal(validateDestructiveAndroidPath('/storage/ABCD-1234', 0).ok, false);
+  assert.equal(validateDestructiveAndroidPath('/mnt/media_rw/ABCD-1234', 0).ok, false);
+  assert.equal(validateDestructiveAndroidPath('/data/media/0/Download/x.txt', 0).ok, false);
+
+  // Legitimate paths with accents, spaces and special chars allowed
+  assert.equal(
+    validateDestructiveAndroidPath('/storage/emulated/10/Download/Ação & Café (cópia).txt', 10).ok,
+    true,
+  );
+  assert.equal(validateDestructiveAndroidPath('/storage/ABCD-1234/Download/backup.zip', 0).ok, true);
 });
 
 test('isSafeAndroidPath rejects relative paths, .. segments, and control characters', () => {

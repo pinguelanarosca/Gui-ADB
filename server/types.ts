@@ -152,11 +152,14 @@ export interface AppOpInfo {
 export interface RunningProcess {
   pid: number;
   user: string;
+  userId?: number | null;
   packageName: string;
   rssKb: number;
   vszKb: number;
   cpuPercent?: number;
   state: string;
+  isEssential?: boolean;
+  essentialReason?: string;
 }
 
 export interface RunningServiceInfo {
@@ -185,6 +188,12 @@ export interface LargeFileItem {
   extension: string;
 }
 
+export interface StorageCategorySummary {
+  category: string;
+  count: number;
+  totalBytes: number;
+}
+
 export interface DuplicateGroup {
   signature: string;
   sizeBytes: number;
@@ -201,7 +210,11 @@ export interface StorageAnalysisResult {
   totalScannedFiles: number;
   directories: Array<{ path: string; name: string; sizeBytes: number }>;
   largeFiles: LargeFileItem[];
+  oldFiles?: LargeFileItem[];
+  categoryBreakdown?: StorageCategorySummary[];
   duplicateGroups: DuplicateGroup[];
+  duplicatesHashedWith?: 'sha256' | 'md5' | 'size_name';
+  duplicatesTruncated?: boolean;
   limitations: string[];
 }
 
@@ -212,7 +225,7 @@ export interface CleanableCategory {
   pathOrScope: string;
   estimatedBytes: number;
   itemCount: number;
-  type: 'cache' | 'temp' | 'thumbnails' | 'empty_dirs' | 'app_data_warning';
+  type: 'cache' | 'temp' | 'thumbnails' | 'empty_dirs' | 'apk' | 'app_data_warning';
   requiresRootOrBlocked?: boolean;
   note?: string;
   samplePaths: string[];
@@ -239,7 +252,27 @@ export interface BackupArchiveInfo {
   createdAt: string;
   deviceSerial?: string;
   deviceModel?: string;
+  userId?: number;
+  sha256?: string;
+  packages?: string[];
   notes?: string;
+}
+
+export interface ExportedApkEntry {
+  packageName: string;
+  files: string[];
+  totalBytes: number;
+  updatedAt: string;
+}
+
+export interface ScrcpyCapabilities {
+  available: boolean;
+  version: string | null;
+  supportsFullscreen: boolean;
+  supportsNoAudio: boolean;
+  supportsNoControl: boolean;
+  supportsNoClipboardAutosync: boolean;
+  orientationFlag: 'lock-video-orientation' | 'orientation';
 }
 
 export interface AdvancedSettingsSnapshot {
@@ -247,6 +280,9 @@ export interface AdvancedSettingsSnapshot {
   transitionAnimationScale: string | null;
   animatorDurationScale: string | null;
   screenOffTimeoutMs: string | null;
+  screenBrightness?: string | null;
+  screenBrightnessMode?: string | null;
+  accelerometerRotation?: string | null;
   stayOnWhilePluggedIn: string | null;
   showTouches: string | null;
   pointerLocation: string | null;
@@ -306,11 +342,19 @@ export type OperationType =
 
 export type OperationStatus = 'pending' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled';
 
+export type OperationResultStatus = 'success' | 'confirmed_failure' | 'unexecuted' | 'unknown_result';
+
+export interface OperationQueuedItem {
+  itemId: string;
+  target: string;
+  params?: Record<string, unknown>;
+}
+
 export interface OperationItemResult {
   itemId?: string;
   target: string;
   success: boolean;
-  resultStatus?: 'success' | 'confirmed_failure' | 'unexecuted' | 'unknown_result';
+  resultStatus?: OperationResultStatus;
   message: string;
   stdout?: string;
   stderr?: string;
@@ -340,6 +384,7 @@ export interface OperationJob {
   error?: string;
   reversibleCount: number;
   revertedAt?: string;
+  retriedFromJobId?: string;
   averageItemMs?: number;
   estimatedRemainingMs?: number;
   queuedItems?: Array<{

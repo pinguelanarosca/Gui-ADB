@@ -19,6 +19,8 @@ export interface SupervisorHandoff {
   expectedPort?: number;
   runtimeCopyDir?: string;
   systemdScopeUnit?: string;
+  readyFile?: string;
+  lockFile?: string;
   mode: 'systemd' | 'process';
   systemdService?: string;
   startCommand?: {
@@ -84,7 +86,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function isPidAlive(pid: number): boolean {
+export function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
@@ -137,25 +139,39 @@ export async function probeHealth(
     const res = await fetch(healthUrl, { signal: controller.signal });
     clearTimeout(timer);
 
-    if (!res.ok) {
-      return { healthy: false, error: `HTTP ${res.status}` };
+    if (res.status !== 200) {
+      return { healthy: false, error: `HTTP inesperado ${res.status} (esperado 200).` };
     }
     const json = (await res.json()) as HealthProbeResponse;
-    if (!json || json.ok !== true) {
+    if (!json || typeof json !== 'object' || json.ok !== true) {
       return { healthy: false, body: json, error: 'Resposta /api/health não retornou ok=true.' };
     }
-    if (json.service && json.service !== 'adb-control-center') {
+    if (json.service !== 'adb-control-center') {
       return {
         healthy: false,
         body: json,
-        error: `Serviço inesperado em /api/health (${json.service}).`,
+        error: `Serviço inesperado ou ausente em /api/health (${String(json.service ?? 'ausente')}).`,
       };
     }
-    if (opts?.expectedPort && Number(json.port) !== opts.expectedPort) {
+    if (typeof json.port !== 'number' || !Number.isInteger(json.port) || json.port <= 0) {
+      return {
+        healthy: false,
+        body: json,
+        error: `Porta ausente ou inválida em /api/health (${String(json.port ?? 'ausente')}).`,
+      };
+    }
+    if (opts?.expectedPort && json.port !== opts.expectedPort) {
       return {
         healthy: false,
         body: json,
         error: `Porta em /api/health (${json.port}) diverge da esperada (${opts.expectedPort}).`,
+      };
+    }
+    if (typeof json.pid !== 'number' || !Number.isInteger(json.pid) || json.pid <= 0) {
+      return {
+        healthy: false,
+        body: json,
+        error: `PID ausente ou inválido em /api/health (${String(json.pid ?? 'ausente')}).`,
       };
     }
     if (opts?.forbidPid && json.pid === opts.forbidPid) {
@@ -165,30 +181,110 @@ export async function probeHealth(
         error: `Processo antigo (PID ${opts.forbidPid}) ainda respondeu em /api/health.`,
       };
     }
-    if (opts?.expectedPid && json.pid && json.pid !== opts.expectedPid) {
+    if (opts?.expectedPid && json.pid !== opts.expectedPid) {
       return {
         healthy: false,
         body: json,
         error: `PID em /api/health (${json.pid}) diverge do processo iniciado (${opts.expectedPid}).`,
       };
     }
-    if (expectedCommit && json.commit && json.commit !== expectedCommit) {
-      return {
-        healthy: false,
-        body: json,
-        error: `Commit em execução (${json.commit.slice(0, 7)}) diverge do esperado (${expectedCommit.slice(0, 7)}).`,
-      };
-    }
-    if (expectedCommit && !json.commit) {
+    if (typeof json.commit !== 'string' || !json.commit.trim()) {
       return {
         healthy: false,
         body: json,
         error: 'Endpoint /api/health não informou o commit em execução.',
       };
     }
+    if (expectedCommit && json.commit !== expectedCommit) {
+      return {
+        healthy: false,
+        body: json,
+        error: `Commit em execução (${json.commit.slice(0, 7)}) diverge do esperado (${expectedCommit.slice(0, 7)}).`,
+      };
+    }
     return { healthy: true, body: json };
   } catch (err) {
     return { healthy: false, error: err instanceof Error ? err.message : 'Falha de conexão em /api/health' };
+  }
+}
+
+export function isFileLockActive(lockPath: string): boolean {
+  if (!fs.existsSync(lockPath)) return false;
+  try {
+    const existing = JSON.parse(fs.readFileSync(lockPath, 'utf-8')) as { pid?: number };
+    return Boolean(existing?.pid && isPidAlive(existing.pid));
+  } catch {
+    return false;
+  }
+}
+
+export function acquireFileLock(lockPath: string, payload: Record<string, unknown>): boolean {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx');
+      fs.writeFileSync(fd, JSON.stringify(payload), 'utf-8');
+      fs.closeSync(fd);
+      return true;
+    } catch (err) {
+      const e = err as NodeJS.ErrnoException;
+      if (e.code !== 'EEXIST') return false;
+      try {
+        const existing = JSON.parse(fs.readFileSync(lockPath, 'utf-8')) as { pid?: number };
+        if (existing?.pid && isPidAlive(existing.pid)) {
+          return false;
+        }
+        fs.unlinkSync(lockPath);
+      } catch {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+export function releaseFileLock(lockPath: string): void {
+  try {
+    if (!fs.existsSync(lockPath)) return;
+    const raw = JSON.parse(fs.readFileSync(lockPath, 'utf-8')) as { pid?: number };
+    if (!raw?.pid || raw.pid === process.pid || !isPidAlive(raw.pid)) {
+      fs.unlinkSync(lockPath);
+    }
+  } catch {
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function writeAtomicReadySignal(readyFile: string | undefined, info: Record<string, unknown>): void {
+  if (!readyFile) return;
+  fs.mkdirSync(path.dirname(readyFile), { recursive: true });
+  const tmp = `${readyFile}.tmp.${process.pid}`;
+  fs.writeFileSync(tmp, JSON.stringify(info, null, 2), 'utf-8');
+  fs.renameSync(tmp, readyFile);
+}
+
+async function verifySystemdScopeIfConfigured(scopeUnit: string | undefined): Promise<{ ok: boolean; error?: string }> {
+  if (!scopeUnit) return { ok: true };
+  try {
+    const { stdout } = await execFileAsync(
+      'systemctl',
+      ['--user', 'show', scopeUnit, '--property=ActiveState', '--value'],
+      { timeout: 4000 },
+    );
+    const state = stdout.trim();
+    if (state === 'active' || state === 'activating') {
+      return { ok: true };
+    }
+    return { ok: false, error: `Escopo systemd do supervisor não está ativo (${state || 'desconhecido'}).` };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Falha ao verificar escopo systemd do supervisor.',
+    };
   }
 }
 
@@ -281,6 +377,13 @@ async function killProcessSafely(pid: number | undefined): Promise<void> {
 }
 
 function cleanupRuntimeCopy(config: SupervisorHandoff): void {
+  if (config.readyFile) {
+    try {
+      fs.rmSync(config.readyFile, { force: true });
+    } catch {
+      // ignore
+    }
+  }
   if (!config.runtimeCopyDir) return;
   const resolved = path.resolve(config.runtimeCopyDir);
   if (
@@ -302,8 +405,46 @@ export async function runSupervisedRestart(config: SupervisorHandoff): Promise<S
   const startedMs = config.startedAt ? Date.parse(config.startedAt) : Date.now();
   const store = new LocalStore(config.dataDir);
   const serviceName = config.systemdService || 'adb-control-center.service';
+  const lockPath = config.lockFile || path.join(config.dataDir, 'updater-supervisor.lock');
+
+  if (
+    !acquireFileLock(lockPath, {
+      pid: process.pid,
+      toCommit: config.toCommit,
+      startedAt: new Date().toISOString(),
+    })
+  ) {
+    return {
+      ok: false,
+      rolledBack: false,
+      restoredHealthy: false,
+      error: 'Já existe outro supervisor de atualização ativo para esta instância.',
+    };
+  }
 
   try {
+    if (config.mode === 'systemd' && config.systemdScopeUnit) {
+      const scopeCheck = await verifySystemdScopeIfConfigured(config.systemdScopeUnit);
+      if (!scopeCheck.ok) {
+        return {
+          ok: false,
+          rolledBack: false,
+          restoredHealthy: false,
+          error: scopeCheck.error || 'Falha na validação do escopo systemd do supervisor.',
+        };
+      }
+    }
+
+    // Signal readiness to the old server process BEFORE waiting for it to exit.
+    writeAtomicReadySignal(config.readyFile, {
+      ok: true,
+      pid: process.pid,
+      mode: config.mode,
+      systemdScopeUnit: config.systemdScopeUnit || null,
+      toCommit: config.toCommit,
+      readyAt: new Date().toISOString(),
+    });
+
     // 1. Wait for previous server process to release port cleanly
     await waitForPidExit(config.oldPid, 10000);
 
@@ -334,6 +475,16 @@ export async function runSupervisedRestart(config: SupervisorHandoff): Promise<S
           expectedPid: spawnedHandle?.pid,
         });
         if (probe.healthy) {
+          if (config.mode === 'systemd') {
+            try {
+              await execFileAsync('systemctl', ['--user', 'is-active', serviceName], { timeout: 4000 });
+            } catch {
+              bootError = `Serviço ${serviceName} não permaneceu ativo no systemd após health check.`;
+              await sleep(pollIntervalMs);
+              continue;
+            }
+          }
+
           // Success! Update store and clear pending verification / any prior failed marker on this commit
           store.clearFailedCommit(config.toCommit);
           store.updateUpdaterState({ pendingVerification: null });
@@ -435,6 +586,7 @@ export async function runSupervisedRestart(config: SupervisorHandoff): Promise<S
       error: bootError,
     };
   } finally {
+    releaseFileLock(lockPath);
     cleanupRuntimeCopy(config);
   }
 }
