@@ -1,18 +1,20 @@
-import { Globe, Monitor, Power, RefreshCw, RotateCcw, Sliders } from 'lucide-react';
-import React, { useEffect, useState } from 'react';
+import { Globe, Monitor, Moon, Power, RefreshCw, RotateCcw, Sliders, Usb } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { ConfirmBatchModal } from '../components/ConfirmBatchModal';
-import { AdvancedSettingsSnapshot } from '../types/adb';
+import { AdvancedSettingsSnapshot, OperationJob } from '../types/adb';
 
 interface AdvancedSettingsViewProps {
   serial: string | null;
   userId: number;
+  lastCompletedJob?: OperationJob | null;
   onJobEnqueued: () => void;
 }
 
 export const AdvancedSettingsView: React.FC<AdvancedSettingsViewProps> = ({
   serial,
   userId,
+  lastCompletedJob,
   onJobEnqueued,
 }) => {
   const [snapshot, setSnapshot] = useState<AdvancedSettingsSnapshot | null>(null);
@@ -22,6 +24,7 @@ export const AdvancedSettingsView: React.FC<AdvancedSettingsViewProps> = ({
   const [dnsMode, setDnsMode] = useState('off');
   const [dnsHostname, setDnsHostname] = useState('');
   const [rebootConfirmMode, setRebootConfirmMode] = useState<string | null>(null);
+  const lastReloadJobRef = useRef<string | null>(null);
 
   const loadSettings = async () => {
     if (!serial) return;
@@ -42,9 +45,18 @@ export const AdvancedSettingsView: React.FC<AdvancedSettingsViewProps> = ({
     void loadSettings();
   }, [serial]);
 
+  useEffect(() => {
+    if (!serial || !lastCompletedJob || lastCompletedJob.deviceSerial !== serial) return;
+    if (lastCompletedJob.id === lastReloadJobRef.current) return;
+    if (lastCompletedJob.type === 'setting_update') {
+      lastReloadJobRef.current = lastCompletedJob.id;
+      void loadSettings();
+    }
+  }, [lastCompletedJob, serial]);
+
   const applySetting = async (
     title: string,
-    namespace: 'system' | 'secure' | 'global' | 'wm',
+    namespace: 'system' | 'secure' | 'global' | 'wm' | 'uimode' | 'usb',
     key: string,
     value: string,
     previousValue: string | null,
@@ -59,7 +71,6 @@ export const AdvancedSettingsView: React.FC<AdvancedSettingsViewProps> = ({
       items: [{ target: key, params: { namespace, key, value, previousValue } }],
     });
     onJobEnqueued();
-    setTimeout(() => void loadSettings(), 900);
   };
 
   const handleReboot = async () => {
@@ -86,10 +97,18 @@ export const AdvancedSettingsView: React.FC<AdvancedSettingsViewProps> = ({
 
   return (
     <div className="space-y-5">
-      <div className="flex items-center justify-between">
-        <p className="text-xs text-slate-400">
-          Todas as alterações salvam o valor anterior no histórico para permitir reversão posterior.
-        </p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
+          <span>Todas as alterações salvam o valor anterior no histórico para permitir reversão posterior.</span>
+          {snapshot?.adbWifiEnabled !== null && snapshot?.adbWifiEnabled !== undefined && (
+            <span className="font-mono text-slate-300">
+              ADB Wi-Fi:{' '}
+              <strong className={snapshot.adbWifiEnabled === '1' ? 'text-emerald-400' : 'text-slate-400'}>
+                {snapshot.adbWifiEnabled === '1' ? 'Ativo' : 'Desativado'}
+              </strong>
+            </span>
+          )}
+        </div>
         <button
           type="button"
           onClick={() => void loadSettings()}
@@ -101,11 +120,11 @@ export const AdvancedSettingsView: React.FC<AdvancedSettingsViewProps> = ({
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        {/* Animation Scales */}
+        {/* Animation Scales, Screen Timeout & Font Scale */}
         <div className="rounded-2xl border border-white/[0.07] bg-[#121420] p-5 space-y-4">
           <div className="flex items-center gap-2 text-sm font-bold text-white">
             <Sliders className="h-4 w-4 text-violet-400" />
-            Escalas de Animação do Sistema
+            Animações, Fonte e Tempo de Tela
           </div>
 
           {(
@@ -138,13 +157,85 @@ export const AdvancedSettingsView: React.FC<AdvancedSettingsViewProps> = ({
               </div>
             </div>
           ))}
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs pt-2 border-t border-white/[0.06]">
+            <div>
+              <div className="text-slate-200 font-medium">Tempo limite de tela (screen_off_timeout)</div>
+              <div className="text-[11px] font-mono text-slate-500">
+                Atual: {snapshot?.screenOffTimeoutMs ? `${Math.round(Number(snapshot.screenOffTimeoutMs) / 1000)}s` : 'N/D'}
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1">
+              {(
+                [
+                  ['30s', '30000'],
+                  ['1m', '60000'],
+                  ['2m', '120000'],
+                  ['5m', '300000'],
+                  ['10m', '600000'],
+                ] as const
+              ).map(([label, val]) => (
+                <button
+                  key={val}
+                  type="button"
+                  onClick={() =>
+                    void applySetting(
+                      `Timeout de tela para ${label}`,
+                      'system',
+                      'screen_off_timeout',
+                      val,
+                      snapshot?.screenOffTimeoutMs ?? '60000',
+                    )
+                  }
+                  className={`rounded-lg px-2.5 py-1 font-mono text-xs transition-colors ${
+                    snapshot?.screenOffTimeoutMs === val
+                      ? 'bg-violet-600 text-white'
+                      : 'bg-[#181B2A] text-slate-300 hover:bg-[#22263A]'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs pt-2 border-t border-white/[0.06]">
+            <div>
+              <div className="text-slate-200 font-medium">Escala de fonte (font_scale)</div>
+              <div className="text-[11px] font-mono text-slate-500">Atual: {snapshot?.fontScale ?? '1.0'}</div>
+            </div>
+            <div className="flex items-center gap-1">
+              {['0.85', '1.0', '1.15', '1.3'].map((val) => (
+                <button
+                  key={val}
+                  type="button"
+                  onClick={() =>
+                    void applySetting(
+                      `Escala de fonte para ${val}`,
+                      'system',
+                      'font_scale',
+                      val,
+                      snapshot?.fontScale ?? '1.0',
+                    )
+                  }
+                  className={`rounded-lg px-2.5 py-1 font-mono text-xs transition-colors ${
+                    snapshot?.fontScale === val || (val === '1.0' && snapshot?.fontScale === '1')
+                      ? 'bg-violet-600 text-white'
+                      : 'bg-[#181B2A] text-slate-300 hover:bg-[#22263A]'
+                  }`}
+                >
+                  {val}
+                </button>
+              ))}
+            </div>
+          </div>
         </div>
 
         {/* Display DPI & Resolution */}
         <div className="rounded-2xl border border-white/[0.07] bg-[#121420] p-5 space-y-4">
           <div className="flex items-center gap-2 text-sm font-bold text-white">
             <Monitor className="h-4 w-4 text-sky-400" />
-            Tela, DPI e Resolução (<span className="font-mono text-xs">wm</span>)
+            Tela, DPI, Resolução (<span className="font-mono text-xs">wm</span>) e Tema
           </div>
 
           <div className="space-y-2 text-xs">
@@ -228,6 +319,77 @@ export const AdvancedSettingsView: React.FC<AdvancedSettingsViewProps> = ({
                 <RotateCcw className="h-3.5 w-3.5" />
                 Reset
               </button>
+            </div>
+          </div>
+
+          {/* Night Mode & USB Function */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-white/[0.06] text-xs">
+            <div>
+              <div className="flex items-center gap-1.5 text-slate-300 font-medium mb-1.5">
+                <Moon className="h-3.5 w-3.5 text-violet-400" />
+                Modo Noturno ({snapshot?.nightMode || 'N/D'})
+              </div>
+              <div className="flex gap-1">
+                {(
+                  [
+                    ['Auto', 'auto'],
+                    ['Escuro', 'yes'],
+                    ['Claro', 'no'],
+                  ] as const
+                ).map(([label, val]) => (
+                  <button
+                    key={val}
+                    type="button"
+                    onClick={() =>
+                      void applySetting(
+                        `Modo noturno: ${label}`,
+                        'uimode',
+                        'night',
+                        val,
+                        snapshot?.nightMode ?? 'auto',
+                      )
+                    }
+                    className={`rounded-lg px-2.5 py-1.5 text-xs ${
+                      snapshot?.nightMode === val
+                        ? 'bg-violet-600 text-white'
+                        : 'bg-[#181B2A] text-slate-300 hover:bg-[#22263A]'
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <div className="flex items-center gap-1.5 text-slate-300 font-medium mb-1.5">
+                <Usb className="h-3.5 w-3.5 text-sky-400" />
+                Modo USB ({snapshot?.usbConfiguration || 'N/D'})
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {(['mtp', 'ptp', 'midi', 'adb'] as const).map((fn) => (
+                  <button
+                    key={fn}
+                    type="button"
+                    onClick={() =>
+                      void applySetting(
+                        `Definir USB para ${fn.toUpperCase()}`,
+                        'usb',
+                        'functions',
+                        fn,
+                        snapshot?.usbConfiguration ?? 'mtp',
+                      )
+                    }
+                    className={`rounded-lg px-2.5 py-1.5 font-mono text-xs ${
+                      snapshot?.usbConfiguration?.includes(fn)
+                        ? 'bg-sky-600 text-white'
+                        : 'bg-[#181B2A] text-slate-300 hover:bg-[#22263A]'
+                    }`}
+                  >
+                    {fn.toUpperCase()}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         </div>
@@ -385,3 +547,4 @@ export const AdvancedSettingsView: React.FC<AdvancedSettingsViewProps> = ({
     </div>
   );
 };
+

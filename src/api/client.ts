@@ -4,17 +4,22 @@ import {
   AdvancedSettingsSnapshot,
   AndroidFileEntry,
   AndroidUser,
+  AppOpInfo,
   AppPermissionInfo,
   AppSettings,
+  BackupArchiveInfo,
   CleanableCategory,
+  DeviceCapabilities,
   DeviceOverview,
   DiagnosticReport,
   InstalledApp,
   OperationJob,
   OperationType,
   RunningProcess,
+  RunningServiceInfo,
   ScrcpySession,
   StorageAnalysisResult,
+  StorageVolumeInfo,
   TerminalFavorite,
   TerminalHistoryEntry,
   UpdaterConfig,
@@ -28,7 +33,11 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error((data as { error?: string; output?: string }).error || (data as { output?: string }).output || `Erro HTTP ${res.status}`);
+    throw new Error(
+      (data as { error?: string; output?: string }).error ||
+        (data as { output?: string }).output ||
+        `Erro HTTP ${res.status}`,
+    );
   }
   return data as T;
 }
@@ -66,12 +75,24 @@ export const api = {
   getDeviceOverview: (serial: string) =>
     requestJson<{ overview: DeviceOverview }>(`/api/devices/${encodeURIComponent(serial)}/overview`),
 
+  getCapabilities: (serial: string) =>
+    requestJson<{ capabilities: DeviceCapabilities }>(`/api/devices/${encodeURIComponent(serial)}/capabilities`),
+
   listApps: (serial: string, userId = 0) =>
     requestJson<{ apps: InstalledApp[] }>(`/api/devices/${encodeURIComponent(serial)}/apps?userId=${userId}`),
 
   getAppDetails: (serial: string, packageName: string) =>
     requestJson<{ details: Record<string, string>; permissions: AppPermissionInfo[] }>(
       `/api/devices/${encodeURIComponent(serial)}/apps/${encodeURIComponent(packageName)}/details`,
+    ),
+
+  launchApp: (serial: string, packageName: string, userId = 0) =>
+    requestJson<{ ok: boolean; output: string }>(
+      `/api/devices/${encodeURIComponent(serial)}/apps/${encodeURIComponent(packageName)}/launch`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ userId }),
+      },
     ),
 
   installApk: async (serial: string, file: File, userId = 0, downgrade = false) => {
@@ -88,13 +109,46 @@ export const api = {
     return data as { ok: boolean; output: string };
   },
 
-  listUsers: (serial: string) =>
-    requestJson<{ users: AndroidUser[] }>(`/api/devices/${encodeURIComponent(serial)}/users`),
+  installApksMultiple: async (serial: string, files: File[], userId = 0, downgrade = false) => {
+    const form = new FormData();
+    for (const file of files) {
+      form.append('apks', file);
+    }
+    form.append('userId', String(userId));
+    form.append('downgrade', String(downgrade));
+    const res = await fetch(`/api/devices/${encodeURIComponent(serial)}/apps/install-multiple`, {
+      method: 'POST',
+      body: form,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || data.output || `Erro HTTP ${res.status}`);
+    return data as { ok: boolean; output: string };
+  },
 
-  createUser: (serial: string, name: string, type: 'secondary' | 'managed') =>
+  listUsers: (serial: string) =>
+    requestJson<{ users: AndroidUser[]; currentUserId?: number | null; maxUsers?: number | null }>(
+      `/api/devices/${encodeURIComponent(serial)}/users`,
+    ),
+
+  createUser: (serial: string, name: string, type: 'secondary' | 'managed' | 'restricted' | 'private') =>
     requestJson<{ ok: boolean; output: string }>(`/api/devices/${encodeURIComponent(serial)}/users`, {
       method: 'POST',
       body: JSON.stringify({ name, type }),
+    }),
+
+  switchUser: (serial: string, userId: number) =>
+    requestJson<{ ok: boolean; output: string }>(`/api/devices/${encodeURIComponent(serial)}/users/${userId}/switch`, {
+      method: 'POST',
+    }),
+
+  startUser: (serial: string, userId: number) =>
+    requestJson<{ ok: boolean; output: string }>(`/api/devices/${encodeURIComponent(serial)}/users/${userId}/start`, {
+      method: 'POST',
+    }),
+
+  stopUser: (serial: string, userId: number) =>
+    requestJson<{ ok: boolean; output: string }>(`/api/devices/${encodeURIComponent(serial)}/users/${userId}/stop`, {
+      method: 'POST',
     }),
 
   removeUser: (serial: string, userId: number) =>
@@ -107,6 +161,26 @@ export const api = {
       `/api/devices/${encodeURIComponent(serial)}/apps/${encodeURIComponent(packageName)}/permissions`,
     ),
 
+  getAppOps: (serial: string, packageName: string, userId = 0) =>
+    requestJson<{ appops: AppOpInfo[] }>(
+      `/api/devices/${encodeURIComponent(serial)}/apps/${encodeURIComponent(packageName)}/appops?userId=${userId}`,
+    ),
+
+  setAppOp: (
+    serial: string,
+    packageName: string,
+    op: string,
+    mode: 'allow' | 'ignore' | 'deny' | 'default' | 'foreground',
+    userId = 0,
+  ) =>
+    requestJson<{ ok: boolean; output: string }>(
+      `/api/devices/${encodeURIComponent(serial)}/apps/${encodeURIComponent(packageName)}/appops`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ op, mode, userId }),
+      },
+    ),
+
   scanCleaner: (serial: string) =>
     requestJson<{ categories: CleanableCategory[] }>(`/api/devices/${encodeURIComponent(serial)}/cleaner/scan`),
 
@@ -114,6 +188,9 @@ export const api = {
     requestJson<{ analysis: StorageAnalysisResult }>(
       `/api/devices/${encodeURIComponent(serial)}/storage/analyze?path=${encodeURIComponent(dirPath)}&minLargeMb=${minLargeMb}`,
     ),
+
+  getStorageVolumes: (serial: string) =>
+    requestJson<{ volumes: StorageVolumeInfo[] }>(`/api/devices/${encodeURIComponent(serial)}/files/volumes`),
 
   listFiles: (serial: string, dirPath = '/sdcard') =>
     requestJson<{ path: string; entries: AndroidFileEntry[] }>(
@@ -131,6 +208,22 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ oldPath, newPath }),
     }),
+
+  copyAndroid: (serial: string, srcPath: string, destPath: string) =>
+    requestJson<{ ok: boolean; output: string }>(`/api/devices/${encodeURIComponent(serial)}/files/copy`, {
+      method: 'POST',
+      body: JSON.stringify({ srcPath, destPath }),
+    }),
+
+  getFileChecksum: (serial: string, remotePath: string) =>
+    requestJson<{ path: string; md5: string | null; sha256: string | null }>(
+      `/api/devices/${encodeURIComponent(serial)}/files/checksum?path=${encodeURIComponent(remotePath)}`,
+    ),
+
+  previewTextFile: (serial: string, remotePath: string) =>
+    requestJson<{ path: string; content: string; truncated: boolean }>(
+      `/api/devices/${encodeURIComponent(serial)}/files/preview?path=${encodeURIComponent(remotePath)}`,
+    ),
 
   uploadFileToAndroid: async (serial: string, file: File, destDir: string) => {
     const form = new FormData();
@@ -151,11 +244,31 @@ export const api = {
   listProcesses: (serial: string) =>
     requestJson<{ processes: RunningProcess[] }>(`/api/devices/${encodeURIComponent(serial)}/processes`),
 
+  listRunningServices: (serial: string) =>
+    requestJson<{ services: RunningServiceInfo[] }>(`/api/devices/${encodeURIComponent(serial)}/processes/services`),
+
+  getTopActivity: (serial: string) =>
+    requestJson<{ topActivity: string | null }>(`/api/devices/${encodeURIComponent(serial)}/processes/top-activity`),
+
   getAdvancedSettings: (serial: string) =>
     requestJson<{ settings: AdvancedSettingsSnapshot }>(`/api/devices/${encodeURIComponent(serial)}/settings`),
 
   getDiagnostics: (serial: string) =>
     requestJson<{ report: DiagnosticReport }>(`/api/devices/${encodeURIComponent(serial)}/diagnostics`),
+
+  generateBugreportBlob: async (serial: string) => {
+    const res = await fetch(`/api/devices/${encodeURIComponent(serial)}/bugreport`, { method: 'POST' });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error((err as { error?: string }).error || `Erro HTTP ${res.status}`);
+    }
+    const disposition = res.headers.get('content-disposition') || '';
+    const match = disposition.match(/filename="?([^"]+)"?/i);
+    return {
+      blob: await res.blob(),
+      fileName: match?.[1] || `bugreport-${serial}.zip`,
+    };
+  },
 
   getScrcpySessions: () => requestJson<{ sessions: ScrcpySession[] }>('/api/scrcpy/sessions'),
 
@@ -169,6 +282,10 @@ export const api = {
     showTouches?: boolean;
     noAudio?: boolean;
     borderless?: boolean;
+    noControl?: boolean;
+    alwaysOnTop?: boolean;
+    lockOrientation?: string;
+    noClipboardAutosync?: boolean;
     recordFile?: string;
   }) =>
     requestJson<{ session: ScrcpySession }>('/api/scrcpy/start', {
@@ -211,7 +328,15 @@ export const api = {
     }),
 
   getOperations: () =>
-    requestJson<{ active: OperationJob[]; history: OperationJob[] }>('/api/operations'),
+    requestJson<{ active: OperationJob[]; history: OperationJob[]; queueState?: { paused: boolean; activeCount: number } }>(
+      '/api/operations',
+    ),
+
+  pauseOperations: () =>
+    requestJson<{ paused: boolean }>('/api/operations/pause', { method: 'POST' }),
+
+  resumeOperations: () =>
+    requestJson<{ paused: boolean }>('/api/operations/resume', { method: 'POST' }),
 
   enqueueOperation: (payload: {
     title: string;
@@ -231,10 +356,84 @@ export const api = {
       method: 'POST',
     }),
 
+  retryOperation: (id: string, onlyFailed = true) =>
+    requestJson<{ job: OperationJob }>(`/api/operations/${encodeURIComponent(id)}/retry`, {
+      method: 'POST',
+      body: JSON.stringify({ onlyFailed }),
+    }),
+
   revertOperation: (id: string) =>
     requestJson<{ job: OperationJob }>(`/api/operations/${encodeURIComponent(id)}/revert`, {
       method: 'POST',
     }),
+
+  // Backups & Restore
+  listBackups: () => requestJson<{ backups: BackupArchiveInfo[] }>('/api/backups'),
+
+  deleteBackup: (id: string) =>
+    requestJson<{ deleted: boolean }>(`/api/backups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+
+  getBackupDownloadUrl: (id: string) => `/api/backups/${encodeURIComponent(id)}/download`,
+
+  createAdbBackup: (
+    serial: string,
+    opts: { includeApk?: boolean; sharedStorage?: boolean; allApps?: boolean; packages?: string[]; label?: string },
+  ) =>
+    requestJson<{ ok: boolean; filePath: string; sizeBytes: number; output: string }>(
+      `/api/devices/${encodeURIComponent(serial)}/backup/adb`,
+      {
+        method: 'POST',
+        body: JSON.stringify(opts),
+      },
+    ),
+
+  restoreAdbBackupById: (serial: string, id: string) =>
+    requestJson<{ ok: boolean; output: string }>(`/api/devices/${encodeURIComponent(serial)}/backup/restore-ab`, {
+      method: 'POST',
+      body: JSON.stringify({ id }),
+    }),
+
+  restoreAdbBackupUpload: async (serial: string, file: File) => {
+    const form = new FormData();
+    form.append('backup', file);
+    const res = await fetch(`/api/devices/${encodeURIComponent(serial)}/backup/restore-ab`, {
+      method: 'POST',
+      body: form,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || data.output || `Erro HTTP ${res.status}`);
+    return data as { ok: boolean; output: string };
+  },
+
+  createMediaSnapshot: (serial: string, dirs: string[]) =>
+    requestJson<{ ok: boolean; destDir: string; pulled: string[]; failed: string[] }>(
+      `/api/devices/${encodeURIComponent(serial)}/backup/snapshot`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ dirs }),
+      },
+    ),
+
+  createApkBundle: (serial: string, packages?: string[], userId = 0) =>
+    requestJson<{ job: OperationJob }>(`/api/devices/${encodeURIComponent(serial)}/backup/apk-bundle`, {
+      method: 'POST',
+      body: JSON.stringify({ packages, userId }),
+    }),
+
+  exportSettingsBackup: (serial: string) =>
+    requestJson<{ ok: boolean; fileName: string; filePath: string }>(
+      `/api/devices/${encodeURIComponent(serial)}/backup/settings-export`,
+      { method: 'POST' },
+    ),
+
+  restoreSettingsBackup: (serial: string, id: string) =>
+    requestJson<{ ok: boolean; applied: number; failed: number }>(
+      `/api/devices/${encodeURIComponent(serial)}/backup/settings-restore`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ id }),
+      },
+    ),
 
   getSettings: () => requestJson<{ settings: AppSettings }>('/api/settings'),
 

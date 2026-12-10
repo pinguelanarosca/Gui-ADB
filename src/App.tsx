@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from './api/client';
 import { ConfirmBatchModal } from './components/ConfirmBatchModal';
 import { Sidebar } from './components/Sidebar';
@@ -17,6 +17,7 @@ import {
 } from './types/adb';
 import { AdvancedSettingsView } from './views/AdvancedSettingsView';
 import { AppsView } from './views/AppsView';
+import { BackupView } from './views/BackupView';
 import { BatchOpsView } from './views/BatchOpsView';
 import { CleanerView } from './views/CleanerView';
 import { DashboardView } from './views/DashboardView';
@@ -49,17 +50,24 @@ export default function App() {
 
   const [activeJobs, setActiveJobs] = useState<OperationJob[]>([]);
   const [operationHistory, setOperationHistory] = useState<OperationJob[]>([]);
+  const [queuePaused, setQueuePaused] = useState(false);
+  const [lastCompletedJob, setLastCompletedJob] = useState<OperationJob | null>(null);
+
   const [scrcpySessions, setScrcpySessions] = useState<ScrcpySession[]>([]);
   const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
   const [updaterStatus, setUpdaterStatus] = useState<UpdaterStatus | null>(null);
 
   const [quickRebootConfirm, setQuickRebootConfirm] = useState(false);
+  const lastLoadedOverviewSerial = useRef<string | null>(null);
 
   const loadOperations = useCallback(async () => {
     try {
       const res = await api.getOperations();
       setActiveJobs(res.active);
       setOperationHistory(res.history);
+      if (res.queueState) {
+        setQueuePaused(res.queueState.paused);
+      }
     } catch {
       // ignore transient error
     }
@@ -99,12 +107,7 @@ export default function App() {
 
   const refreshDeviceTelemetry = useCallback(async (serial: string | null) => {
     if (!serial) {
-      setOverview(null);
-      setUsers([]);
-      return;
-    }
-    const dev = devices.find((d) => d.serial === serial);
-    if (dev && dev.state !== 'device') {
+      lastLoadedOverviewSerial.current = null;
       setOverview(null);
       setUsers([]);
       return;
@@ -115,6 +118,7 @@ export default function App() {
         api.getDeviceOverview(serial),
         api.listUsers(serial),
       ]);
+      lastLoadedOverviewSerial.current = serial;
       setOverview(ovRes.overview);
       setUsers(usrRes.users);
     } catch {
@@ -122,7 +126,7 @@ export default function App() {
     } finally {
       setLoadingOverview(false);
     }
-  }, [devices]);
+  }, []);
 
   // Initial load + SSE subscription
   useEffect(() => {
@@ -140,6 +144,24 @@ export default function App() {
           return isActive ? [job, ...without] : without;
         });
         setOperationHistory((prev) => [job, ...prev.filter((j) => j.id !== job.id)].slice(0, 250));
+        if (
+          job.status === 'completed' ||
+          job.status === 'partial' ||
+          job.status === 'failed' ||
+          job.status === 'cancelled'
+        ) {
+          setLastCompletedJob(job);
+        }
+      } catch {
+        // ignore
+      }
+    });
+    es.addEventListener('queue:state', (ev) => {
+      try {
+        const st = JSON.parse((ev as MessageEvent).data) as { paused?: boolean };
+        if (typeof st.paused === 'boolean') {
+          setQueuePaused(st.paused);
+        }
       } catch {
         // ignore
       }
@@ -151,16 +173,24 @@ export default function App() {
     return () => es.close();
   }, [refreshSystem, loadOperations, loadUpdater]);
 
-  // Refresh device overview whenever selected serial changes
+  const activeReadySerial = useMemo(() => {
+    if (!selectedSerial) return null;
+    const ready = devices.some((d) => d.serial === selectedSerial && d.state === 'device');
+    return ready ? selectedSerial : null;
+  }, [selectedSerial, devices]);
+
+  // Refresh device overview ONLY when activeReadySerial transitions (no polling storm on device array re-allocations)
   useEffect(() => {
-    const dev = devices.find((d) => d.serial === selectedSerial);
-    if (selectedSerial && dev?.state === 'device') {
-      void refreshDeviceTelemetry(selectedSerial);
+    if (activeReadySerial) {
+      if (lastLoadedOverviewSerial.current !== activeReadySerial) {
+        void refreshDeviceTelemetry(activeReadySerial);
+      }
     } else {
+      lastLoadedOverviewSerial.current = null;
       setOverview(null);
       setUsers([]);
     }
-  }, [selectedSerial, devices, refreshDeviceTelemetry]);
+  }, [activeReadySerial, refreshDeviceTelemetry]);
 
   // Periodic device hot-plug polling
   useEffect(() => {
@@ -170,11 +200,6 @@ export default function App() {
     }, Math.max(4, intervalSec) * 1000);
     return () => clearInterval(id);
   }, [appSettings?.refreshIntervalSeconds, refreshSystem]);
-
-  const activeReadySerial =
-    selectedSerial && devices.some((d) => d.serial === selectedSerial && d.state === 'device')
-      ? selectedSerial
-      : null;
 
   const handleQuickClean = async () => {
     if (!activeReadySerial) return;
@@ -206,6 +231,21 @@ export default function App() {
   const handleCancelJob = async (id: string) => {
     await api.cancelOperation(id);
     void loadOperations();
+  };
+
+  const handleRetryJob = async (id: string) => {
+    await api.retryOperation(id, true);
+    void loadOperations();
+  };
+
+  const handleToggleQueuePause = async () => {
+    if (queuePaused) {
+      const res = await api.resumeOperations();
+      setQueuePaused(res.paused);
+    } else {
+      const res = await api.pauseOperations();
+      setQueuePaused(res.paused);
+    }
   };
 
   return (
@@ -268,6 +308,7 @@ export default function App() {
               serial={activeReadySerial}
               userId={selectedUserId}
               protectEssential={appSettings?.protectEssentialPackages ?? true}
+              lastCompletedJob={lastCompletedJob}
               onJobEnqueued={() => void loadOperations()}
             />
           )}
@@ -276,6 +317,7 @@ export default function App() {
             <CleanerView
               serial={activeReadySerial}
               userId={selectedUserId}
+              lastCompletedJob={lastCompletedJob}
               onJobEnqueued={() => void loadOperations()}
             />
           )}
@@ -284,6 +326,7 @@ export default function App() {
             <StorageView
               serial={activeReadySerial}
               userId={selectedUserId}
+              lastCompletedJob={lastCompletedJob}
               onJobEnqueued={() => void loadOperations()}
             />
           )}
@@ -292,6 +335,7 @@ export default function App() {
             <FilesView
               serial={activeReadySerial}
               userId={selectedUserId}
+              lastCompletedJob={lastCompletedJob}
               onJobEnqueued={() => void loadOperations()}
             />
           )}
@@ -300,6 +344,7 @@ export default function App() {
             <UsersView
               serial={activeReadySerial}
               selectedUserId={selectedUserId}
+              capabilities={overview?.capabilities || null}
               onSelectUserId={setSelectedUserId}
               onUsersChanged={() => {
                 if (activeReadySerial) void refreshDeviceTelemetry(activeReadySerial);
@@ -311,6 +356,7 @@ export default function App() {
             <PermissionsView
               serial={activeReadySerial}
               userId={selectedUserId}
+              lastCompletedJob={lastCompletedJob}
               onJobEnqueued={() => void loadOperations()}
             />
           )}
@@ -319,6 +365,7 @@ export default function App() {
             <ProcessesView
               serial={activeReadySerial}
               userId={selectedUserId}
+              lastCompletedJob={lastCompletedJob}
               onJobEnqueued={() => void loadOperations()}
             />
           )}
@@ -327,6 +374,7 @@ export default function App() {
             <AdvancedSettingsView
               serial={activeReadySerial}
               userId={selectedUserId}
+              lastCompletedJob={lastCompletedJob}
               onJobEnqueued={() => void loadOperations()}
             />
           )}
@@ -348,12 +396,25 @@ export default function App() {
 
           {activeSection === 'terminal' && <TerminalView serial={activeReadySerial} />}
 
+          {activeSection === 'backup' && (
+            <BackupView
+              serial={activeReadySerial}
+              userId={selectedUserId}
+              capabilities={overview?.capabilities || null}
+              lastCompletedJob={lastCompletedJob}
+              onJobEnqueued={() => void loadOperations()}
+            />
+          )}
+
           {activeSection === 'batch-ops' && (
             <BatchOpsView
               serial={activeReadySerial}
               userId={selectedUserId}
               activeJobs={activeJobs}
               recentJobs={operationHistory}
+              queuePaused={queuePaused}
+              onPauseResume={() => void handleToggleQueuePause()}
+              onRetryJob={(id) => void handleRetryJob(id)}
               onCancelJob={(id) => void handleCancelJob(id)}
               onJobEnqueued={() => void loadOperations()}
             />
@@ -374,7 +435,7 @@ export default function App() {
           )}
         </main>
 
-        {/* Bottom Status Bar (reflects real binary & device state) */}
+        {/* Bottom Status Bar */}
         <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-white/[0.06] bg-[#0D0F18] px-5 py-2 text-[11px] text-slate-400">
           <div className="flex flex-wrap items-center gap-3">
             <span>

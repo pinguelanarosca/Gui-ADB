@@ -2,9 +2,12 @@ import {
   AdbDeviceSummary,
   AndroidFileEntry,
   AndroidUser,
+  AppOpInfo,
   AppPermissionInfo,
   DeviceCapabilities,
   RunningProcess,
+  RunningServiceInfo,
+  StorageVolumeInfo,
   TransportType,
 } from '../types';
 
@@ -219,7 +222,67 @@ export function parseDfOutput(output: string): {
   };
 }
 
-export function parseUsersOutput(output: string): AndroidUser[] {
+export function decodeUserFlags(flagsHex: string): string[] {
+  const cleaned = flagsHex.trim().replace(/^0x/i, '');
+  const value = Number.parseInt(cleaned, 16);
+  if (Number.isNaN(value)) return [];
+  const labels: string[] = [];
+  if (value & 0x00000001) labels.push('PRIMARY');
+  if (value & 0x00000002) labels.push('ADMIN');
+  if (value & 0x00000004) labels.push('GUEST');
+  if (value & 0x00000008) labels.push('RESTRICTED');
+  if (value & 0x00000010) labels.push('INITIALIZED');
+  if (value & 0x00000020) labels.push('MANAGED_PROFILE');
+  if (value & 0x00000040) labels.push('DISABLED');
+  if (value & 0x00000080) labels.push('QUIET_MODE');
+  if (value & 0x00000800) labels.push('MAIN');
+  if (value & 0x00001000) labels.push('FULL');
+  if (value & 0x00010000) labels.push('PROFILE');
+  return labels;
+}
+
+export function classifyAndroidUserType(
+  id: number,
+  name: string,
+  flagsHex: string,
+  userTypeString?: string,
+): AndroidUser['type'] {
+  const ut = (userTypeString || '').toLowerCase();
+  const flagLabels = decodeUserFlags(flagsHex);
+  const lowerName = name.toLowerCase();
+
+  if (id === 0 || flagLabels.includes('PRIMARY') || ut.includes('system.headless')) {
+    return 'primary';
+  }
+  if (ut.includes('profile.private') || lowerName.includes('private space') || lowerName.includes('espaço privado')) {
+    return 'private';
+  }
+  if (ut.includes('profile.managed') || flagLabels.includes('MANAGED_PROFILE')) {
+    return 'work';
+  }
+  if (
+    ut.includes('profile.clone') ||
+    lowerName.includes('clone') ||
+    lowerName.includes('dual') ||
+    lowerName.includes('xspace') ||
+    lowerName.includes('segundo') ||
+    lowerName.includes('parallel')
+  ) {
+    return 'clone';
+  }
+  if (ut.includes('full.guest') || flagLabels.includes('GUEST') || lowerName.includes('guest') || lowerName.includes('convidado')) {
+    return 'guest';
+  }
+  if (ut.includes('full.restricted') || flagLabels.includes('RESTRICTED')) {
+    return 'restricted';
+  }
+  if (lowerName.includes('work') || lowerName.includes('trabalho') || lowerName.includes('managed')) {
+    return 'work';
+  }
+  return 'secondary';
+}
+
+export function parseUsersOutput(output: string, currentUserId?: number | null): AndroidUser[] {
   const users: AndroidUser[] = [];
   // Format: UserInfo{0:Owner:4c13} running
   const regex = /UserInfo\{(\d+):([^:]*):([0-9a-fA-Fx]+)\}(?:\s+(running))?/;
@@ -230,17 +293,44 @@ export function parseUsersOutput(output: string): AndroidUser[] {
     const name = match[2] || `Usuário ${id}`;
     const flags = match[3];
     const running = Boolean(match[4]);
+    const flagLabels = decodeUserFlags(flags);
+    const type = classifyAndroidUserType(id, name, flags);
 
-    let type: AndroidUser['type'] = 'secondary';
-    const lowerName = name.toLowerCase();
-    if (id === 0) type = 'primary';
-    else if (lowerName.includes('work') || lowerName.includes('trabalho') || lowerName.includes('managed')) type = 'work';
-    else if (lowerName.includes('clone') || lowerName.includes('dual') || lowerName.includes('xspace')) type = 'clone';
-    else if (lowerName.includes('guest') || lowerName.includes('convidado')) type = 'guest';
-
-    users.push({ id, name, flags, running, type });
+    users.push({
+      id,
+      name,
+      flags,
+      flagLabels,
+      running,
+      isCurrent: currentUserId !== undefined && currentUserId !== null ? currentUserId === id : undefined,
+      type,
+    });
   }
   return users;
+}
+
+export function enrichUsersWithDumpsysUser(users: AndroidUser[], dumpsysOutput: string, currentUserId?: number | null): AndroidUser[] {
+  const typeMap = new Map<number, string>();
+  const currentBlockRegex = /UserInfo\{(\d+):[^}]*\}([\s\S]*?)(?=UserInfo\{|\n\s*DevicePolicy|\n\s*SupportsSwitchableUsers|$)/g;
+  let match: RegExpExecArray | null;
+  while ((match = currentBlockRegex.exec(dumpsysOutput)) !== null) {
+    const id = Number(match[1]);
+    const body = match[2] || '';
+    const typeMatch = body.match(/Type:\s*([^\s,\r\n]+)/i);
+    if (typeMatch) {
+      typeMap.set(id, typeMatch[1]);
+    }
+  }
+
+  return users.map((u) => {
+    const userTypeString = typeMap.get(u.id);
+    return {
+      ...u,
+      userTypeString,
+      isCurrent: currentUserId !== undefined && currentUserId !== null ? currentUserId === u.id : u.isCurrent,
+      type: classifyAndroidUserType(u.id, u.name, u.flags, userTypeString),
+    };
+  });
 }
 
 export function parsePackageListLines(output: string): Array<{ packageName: string; apkPath: string }> {
@@ -434,3 +524,144 @@ export function parseLogcatLine(line: string): {
     raw: line,
   };
 }
+
+export function parseAppOpsOutput(output: string): AppOpInfo[] {
+  const ops: AppOpInfo[] = [];
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('Uid mode:')) continue;
+    // Example: COARSE_LOCATION: allow; time=+5d2h10m ago
+    // or: CAMERA: ignore
+    const m = line.match(/^([A-Z0-9_]+):\s*([a-zA-Z_]+)/);
+    if (m) {
+      ops.push({
+        op: m[1],
+        mode: m[2].toLowerCase(),
+        rawLine: line,
+      });
+    }
+  }
+  return ops;
+}
+
+export function parseRunningServicesOutput(output: string): RunningServiceInfo[] {
+  const services: RunningServiceInfo[] = [];
+  const seen = new Set<string>();
+  const blocks = output.split(/\*\s+ServiceRecord\{/);
+  for (const block of blocks.slice(1)) {
+    const headerMatch = block.match(/^[0-9a-fA-F]+\s+u\d+\s+([^\s\}]+)\}/);
+    if (!headerMatch) continue;
+    const component = headerMatch[1];
+    const [pkg, svc] = component.split('/');
+    if (!pkg || !svc || seen.has(component)) continue;
+    seen.add(component);
+
+    const processMatch = block.match(/processName=([^\s\r\n]+)/);
+    const pidMatch = block.match(/app=ProcessRecord\{[0-9a-fA-F]+\s+(\d+):/);
+    const uidMatch = block.match(/\suid=(\d+)/);
+    const startMatch = block.match(/startRequested=(true|false)/);
+
+    services.push({
+      packageName: pkg,
+      serviceName: svc,
+      processName: processMatch ? processMatch[1] : pkg,
+      pid: pidMatch ? Number(pidMatch[1]) : null,
+      uid: uidMatch ? uidMatch[1] : null,
+      started: startMatch ? startMatch[1] === 'true' : true,
+    });
+    if (services.length >= 200) break;
+  }
+  return services;
+}
+
+export function parseStorageVolumesOutput(smOutput: string, dfOutput: string): StorageVolumeInfo[] {
+  const volumes: StorageVolumeInfo[] = [
+    {
+      id: 'emulated-0',
+      label: 'Armazenamento Interno (/sdcard)',
+      path: '/sdcard',
+      type: 'internal',
+    },
+  ];
+  const seenPaths = new Set(['/sdcard', '/storage/emulated/0']);
+
+  for (const rawLine of smOutput.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    // Example: public:179,65 mounted 1A2B-3C4D
+    const pub = line.match(/^public:[^\s]+\s+mounted\s+([^\s]+)/i);
+    if (pub) {
+      const uuid = pub[1];
+      const volPath = `/storage/${uuid}`;
+      if (!seenPaths.has(volPath)) {
+        seenPaths.add(volPath);
+        volumes.push({
+          id: uuid,
+          label: `Cartão SD / OTG (${uuid})`,
+          path: volPath,
+          type: 'external',
+        });
+      }
+    }
+  }
+
+  for (const rawLine of dfOutput.split(/\r?\n/)) {
+    const parts = rawLine.trim().split(/\s+/);
+    if (parts.length < 6) continue;
+    const totalKb = Number(parts[1]);
+    const availKb = Number(parts[3]);
+    const mount = parts[parts.length - 1];
+    if (mount === '/data' || mount === '/storage/emulated' || mount === '/storage/emulated/0') {
+      if (!Number.isNaN(totalKb)) volumes[0].totalBytes = totalKb * 1024;
+      if (!Number.isNaN(availKb)) volumes[0].freeBytes = availKb * 1024;
+    } else if (mount.startsWith('/storage/') && !mount.startsWith('/storage/emulated') && !mount.startsWith('/storage/self')) {
+      const existing = volumes.find((v) => v.path === mount);
+      if (existing) {
+        if (!Number.isNaN(totalKb)) existing.totalBytes = totalKb * 1024;
+        if (!Number.isNaN(availKb)) existing.freeBytes = availKb * 1024;
+      } else if (!seenPaths.has(mount)) {
+        seenPaths.add(mount);
+        volumes.push({
+          id: mount,
+          label: `Volume (${mount.replace('/storage/', '')})`,
+          path: mount,
+          type: 'external',
+          totalBytes: Number.isNaN(totalKb) ? null : totalKb * 1024,
+          freeBytes: Number.isNaN(availKb) ? null : availKb * 1024,
+        });
+      }
+    }
+  }
+
+  return volumes;
+}
+
+export function parseWifiSsidFromOutput(output: string): string | null {
+  const patterns = [
+    /SSID:\s*"([^"]+)"/,
+    /WifiInfo\s+SSID:\s*([^,\r\n]+)/,
+    /mWifiInfo\s+SSID:\s*"?([^",\r\n]+)"?/,
+  ];
+  for (const rx of patterns) {
+    const m = output.match(rx);
+    if (m && m[1]) {
+      const clean = m[1].trim().replace(/^"|"$/g, '');
+      if (clean && clean !== '<unknown ssid>' && clean !== 'null') {
+        return clean;
+      }
+    }
+  }
+  return null;
+}
+
+export function parseCpuInfoOutput(output: string): { hardware: string | null; cores: number } {
+  let hardware: string | null = null;
+  let cores = 0;
+  for (const line of output.split(/\r?\n/)) {
+    const procMatch = line.match(/^processor\s*:\s*\d+/i);
+    if (procMatch) cores++;
+    const hwMatch = line.match(/^(?:Hardware|model name)\s*:\s*(.+)$/i);
+    if (hwMatch && !hardware) hardware = hwMatch[1].trim();
+  }
+  return { hardware, cores };
+}
+

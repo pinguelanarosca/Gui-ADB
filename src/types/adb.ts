@@ -5,8 +5,10 @@ export type {
   AndroidFileEntry,
   AndroidUser,
   AppCategory,
+  AppOpInfo,
   AppPermissionInfo,
   AppSettings,
+  BackupArchiveInfo,
   CleanableCategory,
   DeviceCapabilities,
   DeviceOverview,
@@ -20,7 +22,9 @@ export type {
   OperationStatus,
   OperationType,
   RunningProcess,
+  RunningServiceInfo,
   StorageAnalysisResult,
+  StorageVolumeInfo,
   TerminalFavorite,
   TerminalHistoryEntry,
   TransportType,
@@ -44,6 +48,7 @@ export type NavSectionId =
   | 'diagnostics'
   | 'logs'
   | 'terminal'
+  | 'backup'
   | 'batch-ops'
   | 'history'
   | 'settings';

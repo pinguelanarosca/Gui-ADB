@@ -1,11 +1,24 @@
-import { Briefcase, Plus, RefreshCw, Trash2, UserCheck, Users } from 'lucide-react';
+import {
+  ArrowRightLeft,
+  Briefcase,
+  Lock,
+  Play,
+  Plus,
+  RefreshCw,
+  Shield,
+  Square,
+  Trash2,
+  UserCheck,
+  Users,
+} from 'lucide-react';
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
-import { AndroidUser, InstalledApp } from '../types/adb';
+import { AndroidUser, DeviceCapabilities, InstalledApp } from '../types/adb';
 
 interface UsersViewProps {
   serial: string | null;
   selectedUserId: number;
+  capabilities?: DeviceCapabilities | null;
   onSelectUserId: (id: number) => void;
   onUsersChanged: () => void;
 }
@@ -13,15 +26,19 @@ interface UsersViewProps {
 export const UsersView: React.FC<UsersViewProps> = ({
   serial,
   selectedUserId,
+  capabilities,
   onSelectUserId,
   onUsersChanged,
 }) => {
   const [users, setUsers] = useState<AndroidUser[]>([]);
+  const [currentUserId, setCurrentUserId] = useState<number | null>(null);
+  const [maxUsers, setMaxUsers] = useState<number | null>(null);
   const [userApps, setUserApps] = useState<InstalledApp[]>([]);
   const [inspectingUserId, setInspectingUserId] = useState<number>(selectedUserId);
   const [loading, setLoading] = useState(false);
+  const [busyUserId, setBusyUserId] = useState<number | null>(null);
   const [newName, setNewName] = useState('');
-  const [newType, setNewType] = useState<'secondary' | 'managed'>('secondary');
+  const [newType, setNewType] = useState<'secondary' | 'managed' | 'restricted' | 'private'>('secondary');
   const [feedback, setFeedback] = useState<string | null>(null);
 
   const loadUsers = async () => {
@@ -30,6 +47,8 @@ export const UsersView: React.FC<UsersViewProps> = ({
     try {
       const res = await api.listUsers(serial);
       setUsers(res.users);
+      setCurrentUserId(res.currentUserId ?? null);
+      setMaxUsers(res.maxUsers ?? capabilities?.maxUsers ?? null);
     } finally {
       setLoading(false);
     }
@@ -58,7 +77,30 @@ export const UsersView: React.FC<UsersViewProps> = ({
       await loadUsers();
       onUsersChanged();
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : 'Erro ao criar usuário (pode exigir política do dispositivo).');
+      setFeedback(
+        err instanceof Error ? err.message : 'Erro ao criar usuário (pode exigir política do dispositivo).',
+      );
+    }
+  };
+
+  const handleUserLifecycle = async (uid: number, action: 'switch' | 'start' | 'stop') => {
+    if (!serial) return;
+    setBusyUserId(uid);
+    setFeedback(null);
+    try {
+      const res =
+        action === 'switch'
+          ? await api.switchUser(serial, uid)
+          : action === 'start'
+            ? await api.startUser(serial, uid)
+            : await api.stopUser(serial, uid);
+      setFeedback(res.output || `Ação "${action}" aplicada ao usuário ${uid}.`);
+      await loadUsers();
+      onUsersChanged();
+    } catch (err) {
+      setFeedback(err instanceof Error ? err.message : `Erro ao executar ${action} no usuário ${uid}.`);
+    } finally {
+      setBusyUserId(null);
     }
   };
 
@@ -75,12 +117,16 @@ export const UsersView: React.FC<UsersViewProps> = ({
     }
   };
 
-  const typeLabel = (t: AndroidUser['type']) => {
-    switch (t) {
+  const typeLabel = (u: AndroidUser) => {
+    switch (u.type) {
       case 'primary':
         return 'Principal (Dono)';
       case 'work':
         return 'Perfil de Trabalho';
+      case 'private':
+        return 'Espaço Privado (Android 15+)';
+      case 'restricted':
+        return 'Perfil Restrito';
       case 'clone':
         return 'Segundo Espaço / App Clone';
       case 'guest':
@@ -93,7 +139,7 @@ export const UsersView: React.FC<UsersViewProps> = ({
   if (!serial) {
     return (
       <div className="rounded-2xl border border-white/[0.07] bg-[#121420] p-8 text-center text-sm text-slate-400">
-        Conecte um dispositivo Android para gerenciar usuários, perfis de trabalho e segundo espaço.
+        Conecte um dispositivo Android para gerenciar usuários, perfis de trabalho, espaço privado e segundo espaço.
       </div>
     );
   }
@@ -126,11 +172,18 @@ export const UsersView: React.FC<UsersViewProps> = ({
             <select
               id="new-user-type"
               value={newType}
-              onChange={(e) => setNewType(e.target.value as 'secondary' | 'managed')}
+              onChange={(e) =>
+                setNewType(e.target.value as 'secondary' | 'managed' | 'restricted' | 'private')
+              }
               className="rounded-xl border border-white/10 bg-[#0B0C14] px-3 py-2 text-xs text-white focus:border-violet-500 focus:outline-none"
             >
               <option value="secondary">Usuário Secundário</option>
               <option value="managed">Perfil Gerenciado (Trabalho)</option>
+              <option value="restricted">Perfil Restrito</option>
+              <option value="private" disabled={capabilities ? !capabilities.supportsPrivateSpace : false}>
+                Espaço Privado (Android 15+)
+                {capabilities && !capabilities.supportsPrivateSpace ? ' — Indisponível neste SDK' : ''}
+              </option>
             </select>
           </div>
           <button
@@ -142,14 +195,26 @@ export const UsersView: React.FC<UsersViewProps> = ({
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void loadUsers()}
-          className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#181B2A] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-[#22263A]"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-          Atualizar Perfis
-        </button>
+        <div className="flex items-center gap-3">
+          {maxUsers !== null && (
+            <span className="text-xs font-mono text-slate-400">
+              Perfis: <strong className="text-slate-200">{users.length}/{maxUsers}</strong>
+              {currentUserId !== null && (
+                <>
+                  {' · '}Foreground: <strong className="text-emerald-300">ID {currentUserId}</strong>
+                </>
+              )}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={() => void loadUsers()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#181B2A] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-[#22263A]"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            Atualizar Perfis
+          </button>
+        </div>
       </form>
 
       {feedback && (
@@ -164,6 +229,8 @@ export const UsersView: React.FC<UsersViewProps> = ({
           {users.map((u) => {
             const isSelected = u.id === selectedUserId;
             const isInspecting = u.id === inspectingUserId;
+            const isCurrent = Boolean(u.isCurrent || currentUserId === u.id);
+            const busy = busyUserId === u.id;
             return (
               <div
                 key={u.id}
@@ -174,18 +241,37 @@ export const UsersView: React.FC<UsersViewProps> = ({
                 }`}
               >
                 <div className="flex items-start justify-between gap-3">
-                  <div className="flex items-center gap-3">
-                    <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#1B1F33] text-violet-400">
-                      {u.type === 'work' ? <Briefcase className="h-5 w-5" /> : <Users className="h-5 w-5" />}
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-[#1B1F33] text-violet-400 shrink-0">
+                      {u.type === 'work' ? (
+                        <Briefcase className="h-5 w-5" />
+                      ) : u.type === 'private' ? (
+                        <Lock className="h-5 w-5 text-amber-400" />
+                      ) : u.type === 'restricted' ? (
+                        <Shield className="h-5 w-5 text-sky-400" />
+                      ) : (
+                        <Users className="h-5 w-5" />
+                      )}
                     </div>
-                    <div>
-                      <div className="text-sm font-bold text-white">{u.name}</div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-bold text-white truncate">{u.name}</span>
+                        {isCurrent && (
+                          <span className="text-[11px] font-semibold text-emerald-400">Em foco</span>
+                        )}
+                      </div>
                       <div className="text-xs text-slate-400">
-                        ID <span className="font-mono text-slate-200">{u.id}</span> · {typeLabel(u.type)} ·{' '}
+                        ID <span className="font-mono text-slate-200">{u.id}</span> · {typeLabel(u)} ·{' '}
                         <span className={u.running ? 'text-emerald-400' : 'text-slate-500'}>
                           {u.running ? 'Ativo' : 'Parado'}
                         </span>
                       </div>
+                      {(u.userTypeString || (u.flagLabels && u.flagLabels.length > 0)) && (
+                        <div className="text-[11px] font-mono text-slate-500 truncate mt-0.5">
+                          {u.userTypeString ? `${u.userTypeString}` : ''}
+                          {u.flagLabels && u.flagLabels.length > 0 ? ` [${u.flagLabels.join(', ')}]` : ''}
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -194,14 +280,14 @@ export const UsersView: React.FC<UsersViewProps> = ({
                       type="button"
                       onClick={() => void handleRemoveUser(u.id)}
                       aria-label={`Remover usuário ${u.name}`}
-                      className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-400 hover:bg-rose-500/20"
+                      className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-400 hover:bg-rose-500/20 shrink-0"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
                   )}
                 </div>
 
-                <div className="mt-3 flex items-center gap-2">
+                <div className="mt-3 flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     onClick={() => void loadAppsForUser(u.id)}
@@ -219,8 +305,41 @@ export const UsersView: React.FC<UsersViewProps> = ({
                     }`}
                   >
                     <UserCheck className="h-3.5 w-3.5" />
-                    {isSelected ? 'Perfil Ativo na Central' : 'Definir como Perfil Alvo'}
+                    {isSelected ? 'Alvo na Central' : 'Definir Alvo'}
                   </button>
+                  {u.type !== 'work' && u.type !== 'private' && !isCurrent && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleUserLifecycle(u.id, 'switch')}
+                      className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#181B2A] px-2.5 py-1.5 text-[11px] text-sky-300 hover:bg-[#22263A] disabled:opacity-40"
+                    >
+                      <ArrowRightLeft className="h-3 w-3" />
+                      Alternar
+                    </button>
+                  )}
+                  {!u.running && u.id !== 0 && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleUserLifecycle(u.id, 'start')}
+                      className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#181B2A] px-2.5 py-1.5 text-[11px] text-emerald-300 hover:bg-[#22263A] disabled:opacity-40"
+                    >
+                      <Play className="h-3 w-3" />
+                      Iniciar
+                    </button>
+                  )}
+                  {u.running && u.id !== 0 && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => void handleUserLifecycle(u.id, 'stop')}
+                      className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#181B2A] px-2.5 py-1.5 text-[11px] text-amber-300 hover:bg-[#22263A] disabled:opacity-40"
+                    >
+                      <Square className="h-3 w-3" />
+                      Parar
+                    </button>
+                  )}
                 </div>
               </div>
             );
@@ -252,3 +371,4 @@ export const UsersView: React.FC<UsersViewProps> = ({
     </div>
   );
 };
+

@@ -217,7 +217,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         </span>
                       </div>
                       <div className="mt-1 text-[11px] text-slate-500">
-                        Interface: {overview.capabilities.oemSkin} · {overview.capabilities.isRooted ? 'Root detectado' : 'Sem root (ADB padrão)'}
+                        Interface: {overview.capabilities.oemSkin} ·{' '}
+                        {overview.capabilities.isRooted ? 'Root detectado' : 'Sem root (ADB padrão)'}
+                        {overview.network.wifiSsid ? ` · Wi-Fi: ${overview.network.wifiSsid}` : ''}
                       </div>
                     </div>
                   </div>
@@ -395,6 +397,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         {formatBytes(overview.storage.freeBytes)} ({100 - storagePct}%)
                       </span>
                     </div>
+                    {overview.storage.appsBytes !== null && overview.storage.appsBytes !== undefined && (
+                      <div className="flex items-center justify-between">
+                        <span className="text-slate-400">Apps / Mídia (diskstats)</span>
+                        <span className="font-mono tabular-nums text-slate-300">
+                          {formatBytes(overview.storage.appsBytes)} · {formatBytes(overview.storage.mediaBytes)}
+                        </span>
+                      </div>
+                    )}
                     <div className="flex items-center justify-between">
                       <span className="text-slate-400">Patch de Segurança Android</span>
                       <span className="font-mono tabular-nums text-slate-300">

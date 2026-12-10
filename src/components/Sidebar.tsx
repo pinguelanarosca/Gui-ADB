@@ -1,5 +1,6 @@
 import {
   Activity,
+  Archive,
   ArrowLeftRight,
   Cpu,
   FolderOpen,
@@ -57,6 +58,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     { id: 'diagnostics', label: 'Diagnóstico', icon: Cpu },
     { id: 'logs', label: 'Logs (Logcat)', icon: ScrollText },
     { id: 'terminal', label: 'Terminal ADB', icon: Terminal },
+    { id: 'backup', label: 'Backup e Restauração', icon: Archive },
     { id: 'batch-ops', label: 'Operações em Massa', icon: ArrowLeftRight, badge: activeOpsCount || undefined },
     { id: 'history', label: 'Histórico e Restauração', icon: History },
     { id: 'settings', label: 'Configurações', icon: Settings },

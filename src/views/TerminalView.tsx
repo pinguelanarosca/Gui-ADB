@@ -88,7 +88,7 @@ export const TerminalView: React.FC<TerminalViewProps> = ({ serial }) => {
             }}
             className="flex flex-wrap items-center gap-2"
           >
-            <div className="flex flex-1 items-center rounded-xl border border-white/10 bg-[#090A10] px-3 py-2">
+            <div className="flex flex-1 min-w-[220px] items-center rounded-xl border border-white/10 bg-[#090A10] px-3 py-2">
               <span className="font-mono text-xs font-semibold text-violet-400 mr-2 select-none">adb</span>
               <input
                 type="text"

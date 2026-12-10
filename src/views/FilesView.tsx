@@ -1,28 +1,41 @@
 import {
   ArrowUp,
+  Copy,
   Download,
+  Edit3,
+  Eye,
   File,
   Folder,
   FolderPlus,
+  HardDrive,
+  Hash,
   RefreshCw,
   Trash2,
   Upload,
+  X,
 } from 'lucide-react';
 import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { ConfirmBatchModal } from '../components/ConfirmBatchModal';
-import { AndroidFileEntry } from '../types/adb';
+import { AndroidFileEntry, OperationJob, StorageVolumeInfo } from '../types/adb';
 import { formatBytes } from '../utils/formatters';
 
 interface FilesViewProps {
   serial: string | null;
   userId: number;
+  lastCompletedJob?: OperationJob | null;
   onJobEnqueued: () => void;
 }
 
-export const FilesView: React.FC<FilesViewProps> = ({ serial, userId, onJobEnqueued }) => {
+export const FilesView: React.FC<FilesViewProps> = ({
+  serial,
+  userId,
+  lastCompletedJob,
+  onJobEnqueued,
+}) => {
   const [currentPath, setCurrentPath] = useState('/sdcard');
   const [entries, setEntries] = useState<AndroidFileEntry[]>([]);
+  const [volumes, setVolumes] = useState<StorageVolumeInfo[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [transferMsg, setTransferMsg] = useState<string | null>(null);
@@ -32,7 +45,26 @@ export const FilesView: React.FC<FilesViewProps> = ({ serial, userId, onJobEnque
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [confirmDelete, setConfirmDelete] = useState(false);
 
+  const [pathAction, setPathAction] = useState<{
+    mode: 'rename' | 'copy';
+    source: AndroidFileEntry;
+    destPath: string;
+  } | null>(null);
+  const [checksumModal, setChecksumModal] = useState<{
+    path: string;
+    md5: string | null;
+    sha256: string | null;
+    loading: boolean;
+  } | null>(null);
+  const [previewModal, setPreviewModal] = useState<{
+    path: string;
+    content: string;
+    truncated: boolean;
+    loading: boolean;
+  } | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const lastReloadJobRef = useRef<string | null>(null);
 
   const loadDir = async (dirPath: string) => {
     if (!serial) return;
@@ -51,8 +83,22 @@ export const FilesView: React.FC<FilesViewProps> = ({ serial, userId, onJobEnque
   };
 
   useEffect(() => {
+    if (!serial) return;
     void loadDir('/sdcard');
+    api
+      .getStorageVolumes(serial)
+      .then((res) => setVolumes(res.volumes))
+      .catch(() => setVolumes([]));
   }, [serial]);
+
+  useEffect(() => {
+    if (!serial || !lastCompletedJob || lastCompletedJob.deviceSerial !== serial) return;
+    if (lastCompletedJob.id === lastReloadJobRef.current) return;
+    if (lastCompletedJob.type === 'file_delete') {
+      lastReloadJobRef.current = lastCompletedJob.id;
+      void loadDir(currentPath);
+    }
+  }, [lastCompletedJob, serial, currentPath]);
 
   const navigateUp = () => {
     if (currentPath === '/' || currentPath === '/sdcard') return;
@@ -66,6 +112,7 @@ export const FilesView: React.FC<FilesViewProps> = ({ serial, userId, onJobEnque
     if (!files || files.length === 0 || !serial) return;
     setUploading(true);
     setTransferMsg(null);
+    setError(null);
     try {
       for (const file of Array.from(files)) {
         const res = await api.uploadFileToAndroid(serial, file, currentPath);
@@ -95,6 +142,50 @@ export const FilesView: React.FC<FilesViewProps> = ({ serial, userId, onJobEnque
     }
   };
 
+  const handleSubmitPathAction = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!serial || !pathAction || !pathAction.destPath.trim()) return;
+    setError(null);
+    setTransferMsg(null);
+    try {
+      if (pathAction.mode === 'rename') {
+        await api.renameAndroid(serial, pathAction.source.path, pathAction.destPath.trim());
+        setTransferMsg(`Movido/renomeado para: ${pathAction.destPath.trim()}`);
+      } else {
+        await api.copyAndroid(serial, pathAction.source.path, pathAction.destPath.trim());
+        setTransferMsg(`Copiado para: ${pathAction.destPath.trim()}`);
+      }
+      setPathAction(null);
+      await loadDir(currentPath);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Falha na operação com arquivo.');
+    }
+  };
+
+  const handleShowChecksum = async (entry: AndroidFileEntry) => {
+    if (!serial) return;
+    setChecksumModal({ path: entry.path, md5: null, sha256: null, loading: true });
+    try {
+      const res = await api.getFileChecksum(serial, entry.path);
+      setChecksumModal({ path: res.path, md5: res.md5, sha256: res.sha256, loading: false });
+    } catch (err) {
+      setChecksumModal(null);
+      setError(err instanceof Error ? err.message : 'Falha ao calcular hash.');
+    }
+  };
+
+  const handlePreview = async (entry: AndroidFileEntry) => {
+    if (!serial) return;
+    setPreviewModal({ path: entry.path, content: '', truncated: false, loading: true });
+    try {
+      const res = await api.previewTextFile(serial, entry.path);
+      setPreviewModal({ path: res.path, content: res.content, truncated: res.truncated, loading: false });
+    } catch (err) {
+      setPreviewModal(null);
+      setError(err instanceof Error ? err.message : 'Falha ao pré-visualizar arquivo.');
+    }
+  };
+
   const handleDeleteSelected = async () => {
     if (!serial || selected.size === 0) return;
     await api.enqueueOperation({
@@ -108,7 +199,6 @@ export const FilesView: React.FC<FilesViewProps> = ({ serial, userId, onJobEnque
     setConfirmDelete(false);
     setSelected(new Set());
     onJobEnqueued();
-    setTimeout(() => void loadDir(currentPath), 1200);
   };
 
   if (!serial) {
@@ -142,8 +232,22 @@ export const FilesView: React.FC<FilesViewProps> = ({ serial, userId, onJobEnque
             }}
             className="flex-1 max-w-md rounded-xl border border-white/10 bg-[#0B0C14] px-3 py-2 font-mono text-xs text-white focus:border-violet-500 focus:outline-none"
           />
-          <div className="flex items-center gap-1">
-            {['/sdcard', '/sdcard/Download', '/sdcard/DCIM', '/sdcard/Documents'].map((p) => (
+          <div className="flex flex-wrap items-center gap-1">
+            {volumes.map((v) => (
+              <button
+                key={v.id}
+                type="button"
+                onClick={() => void loadDir(v.path)}
+                title={v.path}
+                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                  currentPath === v.path ? 'bg-sky-600 text-white' : 'bg-[#0B0C14] text-sky-300 hover:text-white'
+                }`}
+              >
+                <HardDrive className="h-3 w-3" />
+                {v.label}
+              </button>
+            ))}
+            {['/sdcard/Download', '/sdcard/DCIM', '/sdcard/Documents'].map((p) => (
               <button
                 key={p}
                 type="button"
@@ -152,7 +256,7 @@ export const FilesView: React.FC<FilesViewProps> = ({ serial, userId, onJobEnque
                   currentPath === p ? 'bg-violet-600 text-white' : 'bg-[#0B0C14] text-slate-400 hover:text-white'
                 }`}
               >
-                {p.replace('/sdcard', '') || '/sdcard'}
+                {p.replace('/sdcard', '')}
               </button>
             ))}
           </div>
@@ -186,6 +290,7 @@ export const FilesView: React.FC<FilesViewProps> = ({ serial, userId, onJobEnque
           <button
             type="button"
             onClick={() => void loadDir(currentPath)}
+            aria-label="Atualizar pasta"
             className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#181B2A] px-3 py-2 text-xs font-medium text-slate-200 hover:bg-[#22263A]"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
@@ -211,6 +316,38 @@ export const FilesView: React.FC<FilesViewProps> = ({ serial, userId, onJobEnque
             className="rounded-xl bg-violet-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-violet-500"
           >
             Criar
+          </button>
+        </form>
+      )}
+
+      {pathAction && (
+        <form
+          onSubmit={handleSubmitPathAction}
+          className="flex flex-wrap items-center gap-2 rounded-2xl border border-violet-500/30 bg-[#141728] p-3 text-xs"
+        >
+          <span className="font-semibold text-violet-300">
+            {pathAction.mode === 'rename' ? 'Renomear / Mover:' : 'Copiar:'}
+          </span>
+          <span className="font-mono text-slate-400 truncate max-w-xs">{pathAction.source.path}</span>
+          <input
+            type="text"
+            required
+            value={pathAction.destPath}
+            onChange={(e) => setPathAction({ ...pathAction, destPath: e.target.value })}
+            className="flex-1 min-w-[220px] rounded-xl border border-white/10 bg-[#0B0C14] px-3 py-1.5 font-mono text-xs text-white focus:border-violet-500 focus:outline-none"
+          />
+          <button
+            type="submit"
+            className="rounded-xl bg-violet-600 px-3.5 py-1.5 font-semibold text-white hover:bg-violet-500"
+          >
+            Confirmar
+          </button>
+          <button
+            type="button"
+            onClick={() => setPathAction(null)}
+            className="rounded-xl border border-white/10 bg-[#181B2A] px-3 py-1.5 text-slate-300"
+          >
+            Cancelar
           </button>
         </form>
       )}
@@ -252,7 +389,7 @@ export const FilesView: React.FC<FilesViewProps> = ({ serial, userId, onJobEnque
                 <th className="px-3 py-3 font-semibold">Permissões</th>
                 <th className="px-3 py-3 font-semibold">Modificado</th>
                 <th className="px-3 py-3 font-semibold text-right">Tamanho</th>
-                <th className="px-4 py-3 font-semibold text-right">Transferência</th>
+                <th className="px-4 py-3 font-semibold text-right">Ações</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-white/[0.05]">
@@ -304,16 +441,60 @@ export const FilesView: React.FC<FilesViewProps> = ({ serial, userId, onJobEnque
                       {entry.type === 'dir' ? '—' : formatBytes(entry.sizeBytes)}
                     </td>
                     <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                      {entry.type === 'file' && (
-                        <a
-                          href={api.getDownloadFileUrl(serial, entry.path)}
-                          download={entry.name}
-                          className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#181B2A] px-2.5 py-1 text-[11px] text-slate-200 hover:bg-[#22263A]"
+                      <div className="inline-flex items-center gap-1">
+                        <button
+                          type="button"
+                          title="Renomear ou mover"
+                          onClick={() =>
+                            setPathAction({ mode: 'rename', source: entry, destPath: entry.path })
+                          }
+                          className="rounded-lg border border-white/10 bg-[#181B2A] p-1.5 text-slate-300 hover:bg-[#22263A]"
                         >
-                          <Download className="h-3 w-3 text-emerald-400" />
-                          Baixar
-                        </a>
-                      )}
+                          <Edit3 className="h-3 w-3" />
+                        </button>
+                        <button
+                          type="button"
+                          title="Copiar"
+                          onClick={() =>
+                            setPathAction({
+                              mode: 'copy',
+                              source: entry,
+                              destPath: `${entry.path}.copia`,
+                            })
+                          }
+                          className="rounded-lg border border-white/10 bg-[#181B2A] p-1.5 text-slate-300 hover:bg-[#22263A]"
+                        >
+                          <Copy className="h-3 w-3" />
+                        </button>
+                        {entry.type === 'file' && (
+                          <>
+                            <button
+                              type="button"
+                              title="Pré-visualizar texto"
+                              onClick={() => void handlePreview(entry)}
+                              className="rounded-lg border border-white/10 bg-[#181B2A] p-1.5 text-sky-300 hover:bg-[#22263A]"
+                            >
+                              <Eye className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              title="Calcular hash MD5 / SHA-256"
+                              onClick={() => void handleShowChecksum(entry)}
+                              className="rounded-lg border border-white/10 bg-[#181B2A] p-1.5 text-violet-300 hover:bg-[#22263A]"
+                            >
+                              <Hash className="h-3 w-3" />
+                            </button>
+                            <a
+                              href={api.getDownloadFileUrl(serial, entry.path)}
+                              download={entry.name}
+                              className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#181B2A] px-2.5 py-1 text-[11px] text-slate-200 hover:bg-[#22263A]"
+                            >
+                              <Download className="h-3 w-3 text-emerald-400" />
+                              Baixar
+                            </a>
+                          </>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))
@@ -322,6 +503,73 @@ export const FilesView: React.FC<FilesViewProps> = ({ serial, userId, onJobEnque
           </table>
         </div>
       </div>
+
+      {/* Checksum Modal */}
+      {checksumModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-lg rounded-2xl border border-white/10 bg-[#121420] p-5 space-y-3 text-xs">
+            <div className="flex items-center justify-between">
+              <div className="font-bold text-white text-sm">Checksums do Arquivo</div>
+              <button
+                type="button"
+                onClick={() => setChecksumModal(null)}
+                className="rounded-lg p-1 text-slate-400 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="font-mono text-slate-400 truncate">{checksumModal.path}</div>
+            {checksumModal.loading ? (
+              <div className="py-4 text-center text-slate-400">Calculando MD5 e SHA-256 no aparelho...</div>
+            ) : (
+              <div className="space-y-2 rounded-xl bg-[#0B0C14] p-3 font-mono">
+                <div>
+                  <span className="text-slate-500">MD5:</span>{' '}
+                  <span className="text-emerald-300 break-all">{checksumModal.md5 || 'Indisponível no dispositivo'}</span>
+                </div>
+                <div>
+                  <span className="text-slate-500">SHA-256:</span>{' '}
+                  <span className="text-sky-300 break-all">{checksumModal.sha256 || 'Indisponível no dispositivo'}</span>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Text Preview Modal */}
+      {previewModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+          <div className="w-full max-w-2xl rounded-2xl border border-white/10 bg-[#121420] p-5 space-y-3 text-xs">
+            <div className="flex items-center justify-between">
+              <div className="font-bold text-white text-sm truncate pr-4">
+                Pré-visualização: <span className="font-mono text-violet-300">{previewModal.path}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewModal(null)}
+                className="rounded-lg p-1 text-slate-400 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            {previewModal.loading ? (
+              <div className="py-8 text-center text-slate-400">Lendo conteúdo textual...</div>
+            ) : (
+              <>
+                <pre className="max-h-[420px] overflow-auto rounded-xl bg-[#090A10] border border-white/[0.06] p-3 font-mono text-[11px] text-slate-200 whitespace-pre-wrap">
+                  {previewModal.content || '(arquivo vazio)'}
+                </pre>
+                {previewModal.truncated && (
+                  <div className="text-[11px] text-amber-300">
+                    Exibição limitada aos primeiros 64 KB do arquivo.
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
       <ConfirmBatchModal
         open={confirmDelete}
@@ -338,3 +586,4 @@ export const FilesView: React.FC<FilesViewProps> = ({ serial, userId, onJobEnque
     </div>
   );
 };
+

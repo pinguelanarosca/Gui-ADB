@@ -70,6 +70,10 @@ const SECTION_META: Record<NavSectionId, { title: string; subtitle: string }> = 
     title: 'Terminal ADB Integrado',
     subtitle: 'Execução direta de comandos ADB com histórico persistente e favoritos',
   },
+  backup: {
+    title: 'Backup e Restauração',
+    subtitle: 'Snapshot de mídia, pacotes APK, configurações do sistema e arquivos .ab via ADB',
+  },
   'batch-ops': {
     title: 'Operações em Massa',
     subtitle: 'Fila assíncrona de execução em lote com cancelamento e detalhamento individual',
@@ -102,7 +106,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   const activeDevice = devices.find((d) => d.serial === selectedSerial);
 
   return (
-    <header className="flex flex-wrap items-center justify-between gap-4 border-b border-white/[0.06] bg-[#0B0C14]/90 px-6 py-4 backdrop-blur-sm">
+    <header className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] bg-[#0B0C14]/90 px-4 sm:px-6 py-4 backdrop-blur-sm">
       <div className="flex items-center gap-3 min-w-0">
         <button
           type="button"
@@ -120,7 +124,7 @@ export const TopBar: React.FC<TopBarProps> = ({
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+      <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 max-w-full">
         {/* Device selector */}
         <div className="flex items-center gap-2 rounded-xl border border-white/[0.08] bg-[#131523] px-3 py-1.5">
           <Smartphone

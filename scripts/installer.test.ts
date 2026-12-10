@@ -285,3 +285,98 @@ test('Instalador não declara sucesso quando o servidor falha na inicialização
     },
   );
 });
+
+test('Migração segura de regra udev legada (0666) da aplicação sem afetar regras de terceiros e KillMode=process no systemd', async (t) => {
+  const projectRoot = process.cwd();
+  const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'adb-cc-udev-migrate-'));
+  const homeDir = path.join(sandbox, 'home');
+  const sourceDir = path.join(sandbox, 'source-repo');
+  const upstreamDir = path.join(sandbox, 'upstream.git');
+  const udevDir = path.join(sandbox, 'udev-etc');
+  const sysUdevDir = path.join(sandbox, 'udev-lib');
+  const mockBinDir = path.join(sandbox, 'mock-bin');
+
+  fs.mkdirSync(homeDir, { recursive: true });
+  fs.mkdirSync(sourceDir, { recursive: true });
+  fs.mkdirSync(upstreamDir, { recursive: true });
+  fs.mkdirSync(udevDir, { recursive: true });
+  fs.mkdirSync(sysUdevDir, { recursive: true });
+  fs.mkdirSync(mockBinDir, { recursive: true });
+  fs.writeFileSync(path.join(mockBinDir, 'adb'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(mockBinDir, 'scrcpy'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+
+  // Seed a legacy insecure app-owned rule AND a third-party rule (even containing 0666)
+  const legacyAppRule = path.join(udevDir, '51-android.rules');
+  fs.writeFileSync(
+    legacyAppRule,
+    '# Managed by adb-control-center\nSUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", MODE="0666"\n',
+  );
+  const userCustomRule = path.join(udevDir, '99-custom-android-dev.rules');
+  const customRuleBody = '# User custom hardware rule\nSUBSYSTEM=="usb", ATTR{idVendor}=="18d1", MODE="0666"\n';
+  fs.writeFileSync(userCustomRule, customRuleBody);
+
+  await git(upstreamDir, ['init', '--bare', '--initial-branch=main']);
+  for (const item of [
+    '.gitignore',
+    'package.json',
+    'package-lock.json',
+    'tsconfig.json',
+    'vite.config.ts',
+    'index.html',
+    'metadata.json',
+    'install.sh',
+    'uninstall.sh',
+    'server.ts',
+    'public',
+    'scripts',
+    'server',
+    'src',
+  ]) {
+    const src = path.join(projectRoot, item);
+    if (fs.existsSync(src)) fs.cpSync(src, path.join(sourceDir, item), { recursive: true });
+  }
+  await git(sourceDir, ['init', '-b', 'main']);
+  await git(sourceDir, ['config', 'user.email', 'test@adbcontrol.local']);
+  await git(sourceDir, ['config', 'user.name', 'Installer Test']);
+  await git(sourceDir, ['add', '.']);
+  await git(sourceDir, ['commit', '-m', 'Migrate test repo']);
+  await git(sourceDir, ['remote', 'add', 'origin', upstreamDir]);
+  await git(sourceDir, ['push', '-u', 'origin', 'main']);
+  fs.symlinkSync(path.join(projectRoot, 'node_modules'), path.join(sourceDir, 'node_modules'), 'dir');
+
+  const port = await getFreePort();
+  const testEnv = {
+    ...process.env,
+    HOME: homeDir,
+    PATH: `${mockBinDir}:${process.env.PATH}`,
+    ADB_CC_SKIP_SYSTEM_PACKAGES: '1',
+    ADB_CC_SKIP_NPM_INSTALL: '1',
+    ADB_CC_DISABLE_SYSTEMD: '1',
+    ADB_CC_DISABLE_UPDATER_SCHEDULER: '1',
+    ADB_CC_ALLOW_CUSTOM_REMOTE: '1',
+    ADB_CC_REPO_URL: upstreamDir,
+    ADB_CC_UDEV_DIR: udevDir,
+    ADB_CC_SYSTEM_UDEV_DIR: sysUdevDir,
+    ADB_CC_PORT: String(port),
+  };
+
+  t.after(async () => {
+    try {
+      await execFileAsync('bash', [path.join(sourceDir, 'uninstall.sh')], { env: testEnv });
+    } catch {
+      // ignore
+    }
+    fs.rmSync(sandbox, { recursive: true, force: true });
+  });
+
+  await execFileAsync('bash', [path.join(sourceDir, 'install.sh')], { env: testEnv, timeout: 90000 });
+
+  // Legacy app-owned 0666 rule MUST have been removed, custom rule MUST remain untouched
+  assert.equal(fs.existsSync(legacyAppRule), false);
+  assert.equal(fs.readFileSync(userCustomRule, 'utf-8'), customRuleBody);
+
+  // Check systemd unit isolates supervisor scope via KillMode=process
+  const unitContent = fs.readFileSync(path.join(homeDir, '.config/systemd/user/adb-control-center.service'), 'utf-8');
+  assert.ok(unitContent.includes('KillMode=process'));
+  assert.ok(unitContent.includes('Restart=on-failure'));
+});

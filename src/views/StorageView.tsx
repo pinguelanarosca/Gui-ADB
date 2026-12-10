@@ -1,17 +1,23 @@
-import { Copy, FileWarning, Folder, HardDrive, RefreshCw, Trash2 } from 'lucide-react';
-import React, { useEffect, useState } from 'react';
+import { Copy, FileWarning, Folder, FolderSearch, HardDrive, RefreshCw, Trash2 } from 'lucide-react';
+import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { ConfirmBatchModal } from '../components/ConfirmBatchModal';
-import { StorageAnalysisResult } from '../types/adb';
+import { OperationJob, StorageAnalysisResult } from '../types/adb';
 import { formatBytes, formatTimestamp } from '../utils/formatters';
 
 interface StorageViewProps {
   serial: string | null;
   userId: number;
+  lastCompletedJob?: OperationJob | null;
   onJobEnqueued: () => void;
 }
 
-export const StorageView: React.FC<StorageViewProps> = ({ serial, userId, onJobEnqueued }) => {
+export const StorageView: React.FC<StorageViewProps> = ({
+  serial,
+  userId,
+  lastCompletedJob,
+  onJobEnqueued,
+}) => {
   const [scanPath, setScanPath] = useState('/sdcard');
   const [minLargeMb, setMinLargeMb] = useState(25);
   const [analysis, setAnalysis] = useState<StorageAnalysisResult | null>(null);
@@ -19,13 +25,16 @@ export const StorageView: React.FC<StorageViewProps> = ({ serial, userId, onJobE
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [tab, setTab] = useState<'large' | 'duplicates' | 'folders'>('large');
+  const lastReloadJobRef = useRef<string | null>(null);
 
-  const runAnalysis = async () => {
+  const runAnalysis = async (overridePath?: string) => {
     if (!serial) return;
+    const targetPath = overridePath ?? scanPath;
+    if (overridePath) setScanPath(overridePath);
     setLoading(true);
     setSelectedPaths(new Set());
     try {
-      const res = await api.analyzeStorage(serial, scanPath, minLargeMb);
+      const res = await api.analyzeStorage(serial, targetPath, minLargeMb);
       setAnalysis(res.analysis);
     } finally {
       setLoading(false);
@@ -35,6 +44,15 @@ export const StorageView: React.FC<StorageViewProps> = ({ serial, userId, onJobE
   useEffect(() => {
     void runAnalysis();
   }, [serial]);
+
+  useEffect(() => {
+    if (!serial || !lastCompletedJob || lastCompletedJob.deviceSerial !== serial) return;
+    if (lastCompletedJob.id === lastReloadJobRef.current) return;
+    if (lastCompletedJob.type === 'file_delete') {
+      lastReloadJobRef.current = lastCompletedJob.id;
+      void runAnalysis();
+    }
+  }, [lastCompletedJob, serial]);
 
   const togglePath = (p: string) => {
     setSelectedPaths((prev) => {
@@ -59,7 +77,6 @@ export const StorageView: React.FC<StorageViewProps> = ({ serial, userId, onJobE
     setConfirmOpen(false);
     setSelectedPaths(new Set());
     onJobEnqueued();
-    setTimeout(() => void runAnalysis(), 1500);
   };
 
   if (!serial) {
@@ -102,7 +119,7 @@ export const StorageView: React.FC<StorageViewProps> = ({ serial, userId, onJobE
           </div>
           <button
             type="button"
-            onClick={runAnalysis}
+            onClick={() => void runAnalysis()}
             disabled={loading}
             className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-500 disabled:opacity-50"
           >
@@ -266,24 +283,42 @@ export const StorageView: React.FC<StorageViewProps> = ({ serial, userId, onJobE
 
       {tab === 'folders' && (
         <div className="rounded-2xl border border-white/[0.07] bg-[#121420] p-4 space-y-2.5">
-          {(analysis?.directories || []).map((dir) => {
-            const maxSize = analysis?.directories[0]?.sizeBytes || 1;
-            const pct = Math.max(2, Math.round((dir.sizeBytes / maxSize) * 100));
-            return (
-              <div key={dir.path} className="space-y-1">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-mono text-slate-200 flex items-center gap-2">
-                    <HardDrive className="h-3.5 w-3.5 text-violet-400" />
-                    {dir.path}
-                  </span>
-                  <span className="font-mono tabular-nums text-slate-300">{formatBytes(dir.sizeBytes)}</span>
+          {(analysis?.directories || []).length === 0 ? (
+            <div className="py-6 text-center text-xs text-slate-400">
+              {loading ? 'Calculando tamanho de pastas...' : 'Nenhuma subpasta listada neste diretório.'}
+            </div>
+          ) : (
+            analysis?.directories.map((dir) => {
+              const maxSize = analysis?.directories[0]?.sizeBytes || 1;
+              const pct = Math.max(2, Math.round((dir.sizeBytes / maxSize) * 100));
+              return (
+                <div key={dir.path} className="space-y-1.5 rounded-xl bg-[#0B0C14] px-3 py-2.5">
+                  <div className="flex items-center justify-between gap-3 text-xs">
+                    <span className="font-mono text-slate-200 flex items-center gap-2 min-w-0 truncate">
+                      <HardDrive className="h-3.5 w-3.5 text-violet-400 shrink-0" />
+                      <span className="truncate">{dir.path}</span>
+                    </span>
+                    <div className="flex items-center gap-3 shrink-0">
+                      <span className="font-mono tabular-nums text-slate-300">{formatBytes(dir.sizeBytes)}</span>
+                      {dir.path !== scanPath && (
+                        <button
+                          type="button"
+                          onClick={() => void runAnalysis(dir.path)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#181B2A] px-2.5 py-1 text-[11px] text-sky-300 hover:bg-[#22263A]"
+                        >
+                          <FolderSearch className="h-3 w-3" />
+                          Analisar Pasta
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="h-1.5 w-full rounded-full bg-[#141726] overflow-hidden">
+                    <div className="h-full bg-violet-500 rounded-full" style={{ width: `${pct}%` }} />
+                  </div>
                 </div>
-                <div className="h-1.5 w-full rounded-full bg-[#0B0C14] overflow-hidden">
-                  <div className="h-full bg-violet-500 rounded-full" style={{ width: `${pct}%` }} />
-                </div>
-              </div>
-            );
-          })}
+              );
+            })
+          )}
         </div>
       )}
 

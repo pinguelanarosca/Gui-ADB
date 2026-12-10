@@ -2,8 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   detectOemSkin,
+  enrichUsersWithDumpsysUser,
   parseAdbDevicesOutput,
+  parseAppOpsOutput,
   parseBatteryDumpsys,
+  parseCpuInfoOutput,
   parseDfOutput,
   parseDumpsysPermissions,
   parseGetpropOutput,
@@ -12,7 +15,10 @@ import {
   parsePackageListLines,
   parseProcMeminfo,
   parsePsOutput,
+  parseRunningServicesOutput,
+  parseStorageVolumesOutput,
   parseUsersOutput,
+  parseWifiSsidFromOutput,
 } from './parsers';
 
 test('parseAdbDevicesOutput parses USB, Wi-Fi and unauthorized devices', () => {
@@ -80,16 +86,31 @@ SwapFree:        1500000 kB`;
   assert.equal(df.freeBytes, 30000000 * 1024);
 });
 
-test('parseUsersOutput parses primary, work profile and clone users', () => {
+test('parseUsersOutput and enrichUsersWithDumpsysUser detect Private Space, Work, Clone, and flags', () => {
   const raw = `Users:
   UserInfo{0:Owner:4c13} running
   UserInfo{10:Work profile:1030} running
+  UserInfo{11:Private:1030} running
   UserInfo{999:XSpace:1010}`;
-  const users = parseUsersOutput(raw);
-  assert.equal(users.length, 3);
+  const dumpsys = `Users:
+  UserInfo{0:Owner:4c13}
+    Type: android.os.usertype.full.SYSTEM
+  UserInfo{10:Work profile:1030}
+    Type: android.os.usertype.profile.MANAGED
+  UserInfo{11:Private:1030}
+    Type: android.os.usertype.profile.PRIVATE
+  UserInfo{999:XSpace:1010}
+    Type: android.os.usertype.profile.CLONE`;
+
+  const base = parseUsersOutput(raw, 0);
+  const users = enrichUsersWithDumpsysUser(base, dumpsys, 0);
+  assert.equal(users.length, 4);
   assert.equal(users[0].type, 'primary');
+  assert.equal(users[0].isCurrent, true);
+  assert.ok(users[0].flagLabels?.includes('PRIMARY'));
   assert.equal(users[1].type, 'work');
-  assert.equal(users[2].type, 'clone');
+  assert.equal(users[2].type, 'private');
+  assert.equal(users[3].type, 'clone');
 });
 
 test('parsePackageListLines handles apk paths with equals signs cleanly', () => {
@@ -129,4 +150,54 @@ drwxrwx--x 4 root sdcard_rw 4096 2026-01-24 14:20 Download
   const logEntry = parseLogcatLine('01-24 14:27:05.123  1234  5678 E ActivityManager: Crash detected');
   assert.equal(logEntry.level, 'E');
   assert.equal(logEntry.tag, 'ActivityManager');
+});
+
+test('parseAppOpsOutput, parseRunningServicesOutput, parseStorageVolumesOutput, Wi-Fi SSID, and CPU info', () => {
+  const appOps = parseAppOpsOutput(`Uid mode: COARSE_LOCATION: foreground
+COARSE_LOCATION: allow; time=+2h ago
+RUN_IN_BACKGROUND: ignore`);
+  assert.equal(appOps.length, 2);
+  assert.equal(appOps[0].op, 'COARSE_LOCATION');
+  assert.equal(appOps[0].mode, 'allow');
+  assert.equal(appOps[1].mode, 'ignore');
+
+  const services = parseRunningServicesOutput(`
+  * ServiceRecord{a1b2c3 u0 com.whatsapp/.messaging.MessageService}
+    processName=com.whatsapp
+    uid=10210
+    startRequested=true
+    app=ProcessRecord{f4e5d6 14200:com.whatsapp/u0a210}
+  * ServiceRecord{dead00 u0 com.example.app/.SyncService}
+    processName=com.example.app:sync
+    uid=10300
+    startRequested=false
+`);
+  assert.equal(services.length, 2);
+  assert.equal(services[0].packageName, 'com.whatsapp');
+  assert.equal(services[0].pid, 14200);
+  assert.equal(services[0].started, true);
+  assert.equal(services[1].started, false);
+
+  const volumes = parseStorageVolumesOutput(
+    `emulated;0 mounted null\npublic:179,65 mounted 1A2B-3C4D\n`,
+    `Filesystem 1K-blocks Used Available Use% Mounted on
+/dev/fuse 110000000 50000000 60000000 45% /storage/emulated
+/dev/block/vold/public:179,65 62000000 10000000 52000000 17% /storage/1A2B-3C4D`,
+  );
+  assert.equal(volumes.length, 2);
+  assert.equal(volumes[0].path, '/sdcard');
+  assert.equal(volumes[0].totalBytes, 110000000 * 1024);
+  assert.equal(volumes[1].path, '/storage/1A2B-3C4D');
+  assert.equal(volumes[1].type, 'external');
+  assert.equal(volumes[1].freeBytes, 52000000 * 1024);
+
+  assert.equal(parseWifiSsidFromOutput('Wifi is enabled\nWifiInfo SSID: "MeuWiFi_5G", BSSID: aa:bb'), 'MeuWiFi_5G');
+  assert.equal(parseWifiSsidFromOutput('mWifiInfo SSID: <unknown ssid>'), null);
+
+  const cpu = parseCpuInfoOutput(`processor : 0
+processor : 1
+processor : 2
+Hardware : Qualcomm Technologies, Inc SM8450`);
+  assert.equal(cpu.cores, 3);
+  assert.equal(cpu.hardware, 'Qualcomm Technologies, Inc SM8450');
 });

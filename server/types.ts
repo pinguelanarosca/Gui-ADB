@@ -31,11 +31,21 @@ export interface DeviceCapabilities {
   device: string;
   oemSkin: 'MIUI/HyperOS' | 'OneUI' | 'ColorOS/OxygenOS' | 'Pixel/AOSP' | 'Motorola' | 'EMUI' | 'Other';
   supportsMultiUser: boolean;
+  supportsSecondaryUsers: boolean;
+  supportsManagedProfile: boolean;
+  supportsPrivateSpace: boolean;
+  maxUsers: number | null;
   supportsCmdPackage: boolean;
   supportsTrimCaches: boolean;
   supportsAppOps: boolean;
   supportsPrivateDns: boolean;
   supportsWirelessDebugging: boolean;
+  supportsAdbBackup: boolean;
+  supportsBugreport: boolean;
+  hasToybox: boolean;
+  hasStat: boolean;
+  hasMd5sum: boolean;
+  hasSha256sum: boolean;
   scopedStorageRestricted: boolean;
   isRooted: boolean;
 }
@@ -118,8 +128,11 @@ export interface AndroidUser {
   id: number;
   name: string;
   flags: string;
+  flagLabels?: string[];
+  userTypeString?: string;
   running: boolean;
-  type: 'primary' | 'work' | 'clone' | 'guest' | 'secondary';
+  isCurrent?: boolean;
+  type: 'primary' | 'work' | 'clone' | 'private' | 'guest' | 'restricted' | 'secondary';
 }
 
 export interface AppPermissionInfo {
@@ -130,6 +143,12 @@ export interface AppPermissionInfo {
   flags: string[];
 }
 
+export interface AppOpInfo {
+  op: string;
+  mode: 'allow' | 'ignore' | 'deny' | 'default' | 'foreground' | string;
+  rawLine: string;
+}
+
 export interface RunningProcess {
   pid: number;
   user: string;
@@ -138,6 +157,15 @@ export interface RunningProcess {
   vszKb: number;
   cpuPercent?: number;
   state: string;
+}
+
+export interface RunningServiceInfo {
+  packageName: string;
+  serviceName: string;
+  processName: string;
+  pid: number | null;
+  uid: string | null;
+  started: boolean;
 }
 
 export interface AndroidFileEntry {
@@ -188,6 +216,30 @@ export interface CleanableCategory {
   requiresRootOrBlocked?: boolean;
   note?: string;
   samplePaths: string[];
+  allPaths?: string[];
+  truncated?: boolean;
+}
+
+export interface StorageVolumeInfo {
+  id: string;
+  label: string;
+  path: string;
+  type: 'internal' | 'external' | 'otg' | 'other';
+  totalBytes?: number | null;
+  freeBytes?: number | null;
+}
+
+export interface BackupArchiveInfo {
+  id: string;
+  name: string;
+  kind: 'adb_ab' | 'media_snapshot' | 'apk_bundle' | 'settings_json';
+  path: string;
+  sizeBytes: number;
+  isDirectory?: boolean;
+  createdAt: string;
+  deviceSerial?: string;
+  deviceModel?: string;
+  notes?: string;
 }
 
 export interface AdvancedSettingsSnapshot {
@@ -198,6 +250,8 @@ export interface AdvancedSettingsSnapshot {
   stayOnWhilePluggedIn: string | null;
   showTouches: string | null;
   pointerLocation: string | null;
+  fontScale: string | null;
+  nightMode: string | null;
   privateDnsMode: string | null;
   privateDnsSpecifier: string | null;
   wmDensityPhysical: string | null;
@@ -216,6 +270,17 @@ export interface DiagnosticReport {
   thermalZones: Array<{ type: string; tempC: number }>;
   batteryDetails: Record<string, string>;
   displayInfo: string;
+  cpuInfo?: {
+    hardware: string | null;
+    cores: number;
+    frequenciesMhz: number[];
+  };
+  connectivity?: {
+    wifiEnabled: boolean | null;
+    wifiSsid: string | null;
+    bluetoothEnabled: boolean | null;
+    bluetoothName: string | null;
+  };
 }
 
 export type OperationType =
@@ -273,6 +338,12 @@ export interface OperationJob {
   error?: string;
   reversibleCount: number;
   revertedAt?: string;
+  averageItemMs?: number;
+  estimatedRemainingMs?: number;
+  queuedItems?: Array<{
+    target: string;
+    params?: Record<string, unknown>;
+  }>;
 }
 
 export interface TerminalFavorite {

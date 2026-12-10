@@ -132,8 +132,40 @@ has_existing_android_udev_rules() {
   return 1
 }
 
+migrate_legacy_app_udev_rules() {
+  local rule_file
+  [[ -d "${UDEV_DIR}" ]] || return 0
+  shopt -s nullglob
+  for rule_file in "${UDEV_DIR}"/*android*.rules "${UDEV_DIR}"/*adb-control-center*.rules; do
+    [[ -f "${rule_file}" ]] || continue
+    # Nunca alterar regras gerenciadas por pacotes oficiais (dpkg)
+    if command -v dpkg >/dev/null 2>&1 && dpkg -S "${rule_file}" >/dev/null 2>&1; then
+      continue
+    fi
+    # Detectar exclusivamente regras criadas anteriormente pelo próprio ADB Control Center
+    local is_app_owned=0
+    if grep -Eq '# Managed (exclusively )?by adb-control-center' "${rule_file}" 2>/dev/null; then
+      is_app_owned=1
+    fi
+    if [[ "${is_app_owned}" -eq 1 ]] && grep -q '0666' "${rule_file}" 2>/dev/null; then
+      echo "-> Migrando regra udev legada insegura (0666) da própria aplicação: ${rule_file}"
+      if [[ -w "${rule_file}" || -w "${UDEV_DIR}" ]]; then
+        rm -f "${rule_file}"
+      elif [[ "${EUID}" -eq 0 ]]; then
+        rm -f "${rule_file}"
+      elif command -v sudo >/dev/null 2>&1; then
+        sudo rm -f "${rule_file}" || true
+      fi
+    fi
+  done
+  shopt -u nullglob
+}
+
 configure_android_udev() {
   local app_rule_file="${UDEV_DIR}/51-adb-control-center-android.rules"
+
+  # Primeiro migrar regras antigas inseguras comprovadamente criadas pela própria aplicação
+  migrate_legacy_app_udev_rules
 
   # Nunca sobrescrever regras existentes (oficiais ou configuradas pelo usuário)
   if has_existing_android_udev_rules; then
@@ -399,7 +431,8 @@ Environment=ADB_CC_DATA_DIR=${DATA_DIR}
 Environment=ADB_CC_MANAGED_BY_SYSTEMD=1
 Environment=ADB_CC_SYSTEMD_SERVICE=${APP_SLUG}.service
 ExecStart=${NODE_BIN} --import tsx ${APP_DIR}/server.ts
-Restart=always
+KillMode=process
+Restart=on-failure
 RestartSec=2
 
 [Install]

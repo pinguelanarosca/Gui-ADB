@@ -1,4 +1,4 @@
-import { Battery, Cpu, Download, Network, RefreshCw, Thermometer, Wifi } from 'lucide-react';
+import { Battery, Cpu, Download, FileArchive, Network, RefreshCw, Thermometer, Wifi } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { DiagnosticReport } from '../types/adb';
@@ -11,6 +11,8 @@ interface DiagnosticsViewProps {
 export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({ serial }) => {
   const [report, setReport] = useState<DiagnosticReport | null>(null);
   const [loading, setLoading] = useState(false);
+  const [bugreportBusy, setBugreportBusy] = useState(false);
+  const [bugreportMsg, setBugreportMsg] = useState<string | null>(null);
 
   const loadDiagnostics = async () => {
     if (!serial) return;
@@ -38,6 +40,26 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({ serial }) => {
     URL.revokeObjectURL(url);
   };
 
+  const handleBugreport = async () => {
+    if (!serial) return;
+    setBugreportBusy(true);
+    setBugreportMsg(null);
+    try {
+      const { blob, fileName } = await api.generateBugreportBlob(serial);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      a.click();
+      URL.revokeObjectURL(url);
+      setBugreportMsg(`Bugreport gerado e baixado: ${fileName}`);
+    } catch (err) {
+      setBugreportMsg(err instanceof Error ? err.message : 'Falha ao gerar bugreport.');
+    } finally {
+      setBugreportBusy(false);
+    }
+  };
+
   if (!serial) {
     return (
       <div className="rounded-2xl border border-white/[0.07] bg-[#121420] p-8 text-center text-sm text-slate-400">
@@ -50,9 +72,18 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({ serial }) => {
     <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.07] bg-[#121420] p-4">
         <div className="text-xs text-slate-400">
-          Leitura direta de <span className="font-mono text-slate-200">dumpsys battery</span>, <span className="font-mono text-slate-200">/proc/meminfo</span>, <span className="font-mono text-slate-200">thermal_zone</span>, <span className="font-mono text-slate-200">sensorservice</span> e <span className="font-mono text-slate-200">ip addr</span>.
+          Leitura direta de <span className="font-mono text-slate-200">dumpsys battery</span>, <span className="font-mono text-slate-200">/proc/meminfo</span>, <span className="font-mono text-slate-200">/proc/cpuinfo</span>, <span className="font-mono text-slate-200">thermal_zone</span>, <span className="font-mono text-slate-200">sensorservice</span> e <span className="font-mono text-slate-200">ip addr</span>.
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={bugreportBusy}
+            onClick={() => void handleBugreport()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-[#181B2A] px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-[#22263A] disabled:opacity-40"
+          >
+            <FileArchive className="h-3.5 w-3.5 text-amber-400" />
+            {bugreportBusy ? 'Gerando Bugreport...' : 'Gerar Bugreport (.zip)'}
+          </button>
           <button
             type="button"
             disabled={!report}
@@ -74,18 +105,36 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({ serial }) => {
         </div>
       </div>
 
+      {bugreportMsg && (
+        <div className="rounded-xl border border-violet-500/30 bg-violet-500/10 px-4 py-2 text-xs text-violet-200">
+          {bugreportMsg}
+        </div>
+      )}
+
       {report && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-          {/* Hardware & System */}
+          {/* Hardware, CPU & System */}
           <div className="rounded-2xl border border-white/[0.07] bg-[#121420] p-5 space-y-3">
             <div className="flex items-center gap-2 text-sm font-bold text-white">
               <Cpu className="h-4 w-4 text-violet-400" />
-              Hardware & Sistema
+              Hardware, CPU & Sistema
             </div>
             <div className="divide-y divide-white/[0.05] text-xs">
               {[
                 ['Fabricante / Modelo', `${report.overview.manufacturer} ${report.overview.model}`],
                 ['Codinome / ABI', `${report.overview.codename || '—'} · ${report.overview.abi}`],
+                [
+                  'CPU / Núcleos',
+                  report.cpuInfo
+                    ? `${report.cpuInfo.hardware || 'ARM/SoC'} · ${report.cpuInfo.cores} núcleo(s)`
+                    : 'N/D',
+                ],
+                [
+                  'Frequências atuais (MHz)',
+                  report.cpuInfo && report.cpuInfo.frequenciesMhz.length > 0
+                    ? report.cpuInfo.frequenciesMhz.join(', ')
+                    : 'Restrito / N/D',
+                ],
                 ['Android / SDK', `Android ${report.overview.androidVersion} (API ${report.overview.sdkLevel})`],
                 ['Build ID', report.overview.buildId],
                 ['Patch de Segurança', report.overview.securityPatch],
@@ -126,12 +175,38 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({ serial }) => {
             </div>
           </div>
 
-          {/* Network Interfaces */}
+          {/* Connectivity & Network Interfaces */}
           <div className="rounded-2xl border border-white/[0.07] bg-[#121420] p-5 space-y-3">
             <div className="flex items-center gap-2 text-sm font-bold text-white">
               <Network className="h-4 w-4 text-sky-400" />
-              Interfaces de Rede ({report.networkInterfaces.length})
+              Conectividade & Interfaces de Rede ({report.networkInterfaces.length})
             </div>
+
+            {report.connectivity && (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs">
+                <div className="rounded-xl bg-[#0B0C14] p-3">
+                  <div className="text-slate-400">Wi-Fi</div>
+                  <div className="mt-0.5 font-mono text-white">
+                    {report.connectivity.wifiEnabled === true
+                      ? `Ativo${report.connectivity.wifiSsid ? ` (${report.connectivity.wifiSsid})` : ''}`
+                      : report.connectivity.wifiEnabled === false
+                        ? 'Desativado'
+                        : 'N/D'}
+                  </div>
+                </div>
+                <div className="rounded-xl bg-[#0B0C14] p-3">
+                  <div className="text-slate-400">Bluetooth</div>
+                  <div className="mt-0.5 font-mono text-white">
+                    {report.connectivity.bluetoothEnabled === true
+                      ? `Ativo${report.connectivity.bluetoothName ? ` (${report.connectivity.bluetoothName})` : ''}`
+                      : report.connectivity.bluetoothEnabled === false
+                        ? 'Desativado'
+                        : 'N/D'}
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="space-y-2 max-h-60 overflow-y-auto text-xs">
               {report.networkInterfaces.map((iface) => (
                 <div key={iface.name} className="rounded-xl bg-[#0B0C14] p-3">
@@ -179,3 +254,4 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = ({ serial }) => {
     </div>
   );
 };
+

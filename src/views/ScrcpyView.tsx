@@ -24,6 +24,10 @@ export const ScrcpyView: React.FC<ScrcpyViewProps> = ({
   const [showTouches, setShowTouches] = useState(false);
   const [noAudio, setNoAudio] = useState(false);
   const [borderless, setBorderless] = useState(false);
+  const [noControl, setNoControl] = useState(false);
+  const [alwaysOnTop, setAlwaysOnTop] = useState(false);
+  const [noClipboardAutosync, setNoClipboardAutosync] = useState(false);
+  const [lockOrientation, setLockOrientation] = useState('');
   const [recordName, setRecordName] = useState('');
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -46,6 +50,10 @@ export const ScrcpyView: React.FC<ScrcpyViewProps> = ({
         showTouches,
         noAudio,
         borderless,
+        noControl,
+        alwaysOnTop,
+        noClipboardAutosync,
+        lockOrientation: lockOrientation || undefined,
         recordFile: recordName.trim() || undefined,
       });
       setFeedback('Sessão scrcpy iniciada com sucesso.');
@@ -115,7 +123,7 @@ export const ScrcpyView: React.FC<ScrcpyViewProps> = ({
           </span>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 text-xs">
           <div>
             <label htmlFor="scrcpy-maxsize" className="block text-slate-400 mb-1">
               Resolução Máx (px)
@@ -162,6 +170,23 @@ export const ScrcpyView: React.FC<ScrcpyViewProps> = ({
               <option value={120}>120 FPS</option>
             </select>
           </div>
+          <div>
+            <label htmlFor="scrcpy-orientation" className="block text-slate-400 mb-1">
+              Orientação
+            </label>
+            <select
+              id="scrcpy-orientation"
+              value={lockOrientation}
+              onChange={(e) => setLockOrientation(e.target.value)}
+              className="w-full rounded-xl border border-white/10 bg-[#0B0C14] px-3 py-2 font-mono text-white"
+            >
+              <option value="">Livre (Automática)</option>
+              <option value="0">Travar 0° (Retrato)</option>
+              <option value="1">Travar 90°</option>
+              <option value="2">Travar 180°</option>
+              <option value="3">Travar 270°</option>
+            </select>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
@@ -172,6 +197,9 @@ export const ScrcpyView: React.FC<ScrcpyViewProps> = ({
               ['Exibir toques na tela (--show-touches)', showTouches, setShowTouches],
               ['Desativar áudio (--no-audio)', noAudio, setNoAudio],
               ['Janela sem bordas (--window-borderless)', borderless, setBorderless],
+              ['Modo somente visualização (--no-control)', noControl, setNoControl],
+              ['Janela sempre no topo (--always-on-top)', alwaysOnTop, setAlwaysOnTop],
+              ['Sem sincronia automática de clipboard', noClipboardAutosync, setNoClipboardAutosync],
             ] as Array<[string, boolean, React.Dispatch<React.SetStateAction<boolean>>]>
           ).map(([label, checked, setter]) => (
             <label key={label} className="flex items-center gap-2.5 rounded-xl bg-[#0B0C14] p-3 cursor-pointer">
@@ -228,6 +256,15 @@ export const ScrcpyView: React.FC<ScrcpyViewProps> = ({
         {feedback && (
           <div className="rounded-xl border border-violet-500/30 bg-violet-500/10 px-4 py-2.5 text-xs text-violet-200">
             {feedback}
+          </div>
+        )}
+
+        {activeSession && activeSession.logs.length > 0 && (
+          <div className="space-y-1.5">
+            <div className="text-[11px] font-semibold text-slate-400">Logs da sessão scrcpy</div>
+            <pre className="max-h-36 overflow-y-auto rounded-xl bg-[#090A10] border border-white/[0.06] p-3 font-mono text-[11px] text-slate-300">
+              {activeSession.logs.join('\n')}
+            </pre>
           </div>
         )}
       </div>

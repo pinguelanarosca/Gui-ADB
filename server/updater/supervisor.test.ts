@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -8,7 +9,7 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { LocalStore } from '../storage';
 import { CommandRunner, DefaultCommandRunner, GitAutoUpdater } from './gitUpdater';
-import { SupervisorHandoff } from './supervisor';
+import { probeHealth, runSupervisedRestart, SupervisorHandoff } from './supervisor';
 
 const execFileAsync = promisify(execFile);
 
@@ -394,4 +395,133 @@ test('Supervisor externo real: rejeita servidor saudável que responde com commi
   assert.equal(await git(appDir, ['rev-parse', 'HEAD']), v1Commit);
   const reloaded = new LocalStore(dataDir);
   assert.equal(reloaded.getUpdaterHistory()[0].status, 'rolled_back');
+});
+
+test('probeHealth rejeita porta errada, PID antigo proibido, PID divergente e ausência de commit', async (t) => {
+  const srv = http.createServer((req, res) => {
+    if (req.url === '/wrong-port') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, service: 'adb-control-center', commit: 'abc1234', port: 9999, pid: 100 }));
+      return;
+    }
+    if (req.url === '/old-pid') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, service: 'adb-control-center', commit: 'abc1234', port: 3040, pid: 555 }));
+      return;
+    }
+    if (req.url === '/no-commit') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, service: 'adb-control-center', port: 3040, pid: 888 }));
+      return;
+    }
+    if (req.url === '/ok') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, service: 'adb-control-center', commit: 'abc1234', port: 3040, pid: 888 }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const addr = srv.address();
+  assert.ok(addr && typeof addr !== 'string');
+  const base = `http://127.0.0.1:${addr.port}`;
+  t.after(() => new Promise<void>((resolve) => srv.close(() => resolve())));
+
+  const badPort = await probeHealth(`${base}/wrong-port`, 'abc1234', { expectedPort: 3040 });
+  assert.equal(badPort.healthy, false);
+  assert.match(badPort.error || '', /Porta em \/api\/health/);
+
+  const badForbid = await probeHealth(`${base}/old-pid`, 'abc1234', { expectedPort: 3040, forbidPid: 555 });
+  assert.equal(badForbid.healthy, false);
+  assert.match(badForbid.error || '', /Processo antigo/);
+
+  const badPid = await probeHealth(`${base}/ok`, 'abc1234', { expectedPort: 3040, expectedPid: 999 });
+  assert.equal(badPid.healthy, false);
+  assert.match(badPid.error || '', /PID em \/api\/health/);
+
+  const noCommit = await probeHealth(`${base}/no-commit`, 'abc1234', { expectedPort: 3040 });
+  assert.equal(noCommit.healthy, false);
+  assert.match(noCommit.error || '', /não informou o commit/);
+
+  const good = await probeHealth(`${base}/ok`, 'abc1234', {
+    expectedPort: 3040,
+    forbidPid: 555,
+    expectedPid: 888,
+  });
+  assert.equal(good.healthy, true);
+});
+
+test('runSupervisedRestart limpa runtimeCopyDir após validação saudável', async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'adb-cc-sup-clean-'));
+  const appDir = path.join(tmp, 'app');
+  const backupDir = path.join(tmp, 'backup');
+  const dataDir = path.join(tmp, 'data');
+  const runtimeCopyDir = path.join(dataDir, 'updater-runtime-123');
+  fs.mkdirSync(appDir, { recursive: true });
+  fs.mkdirSync(backupDir, { recursive: true });
+  fs.mkdirSync(runtimeCopyDir, { recursive: true });
+  fs.writeFileSync(path.join(runtimeCopyDir, 'supervisor.ts'), '// runtime copy');
+
+  const commit = '11223344556677889900';
+  const port = await getFreePort();
+  const srv = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, service: 'adb-control-center', commit, port, pid: process.pid }));
+  });
+  await new Promise<void>((resolve) => srv.listen(port, '127.0.0.1', resolve));
+
+  t.after(async () => {
+    await new Promise<void>((resolve) => srv.close(() => resolve()));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // Use a harmless short-lived child process matching a live pid? Better: run in systemd-like poll against already healthy server by passing script that keeps running?
+  // Wait: in process mode, runSupervisedRestart spawns startCommand and checks expectedPid === spawnedHandle.pid.
+  // So point startCommand to a dummy healthy node server on a new free port!
+  await new Promise<void>((resolve) => srv.close(() => resolve()));
+  const srvPort = await getFreePort();
+  const serverFile = path.join(appDir, 'mini-health.mjs');
+  fs.writeFileSync(
+    serverFile,
+    `import http from 'node:http';
+const s = http.createServer((_req, res) => {
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ ok: true, service: 'adb-control-center', commit: ${JSON.stringify(commit)}, port: ${srvPort}, pid: process.pid }));
+});
+s.listen(${srvPort}, '127.0.0.1');
+`,
+  );
+
+  const res = await runSupervisedRestart({
+    appDir,
+    backupDir,
+    dataDir,
+    runtimeCopyDir,
+    fromCommit: '0000000',
+    toCommit: commit,
+    healthUrl: `http://127.0.0.1:${srvPort}/api/health`,
+    expectedPort: srvPort,
+    mode: 'process',
+    startCommand: {
+      cmd: process.execPath,
+      args: [serverFile],
+      env: {},
+    },
+    startupTimeoutMs: 5000,
+    pollIntervalMs: 100,
+  });
+
+  // Kill spawned mini-health server cleanly via /api/health pid
+  try {
+    const h = await fetch(`http://127.0.0.1:${srvPort}/api/health`);
+    const j = (await h.json()) as { pid?: number };
+    await killTreeByPortCheck(j.pid);
+  } catch {
+    // ignore
+  }
+
+  assert.equal(res.ok, true);
+  assert.equal(fs.existsSync(runtimeCopyDir), false);
 });

@@ -13,6 +13,10 @@ export interface ScrcpyOptions {
   showTouches?: boolean;
   noAudio?: boolean;
   borderless?: boolean;
+  noControl?: boolean;
+  alwaysOnTop?: boolean;
+  lockOrientation?: string;
+  noClipboardAutosync?: boolean;
   recordFile?: string;
 }
 
@@ -33,12 +37,11 @@ export class ScrcpyManager {
     return Array.from(this.sessions.values()).map((s) => s.info);
   }
 
-  startSession(opts: ScrcpyOptions, exportDir: string): ScrcpySessionInfo {
+  async startSession(opts: ScrcpyOptions, exportDir: string): Promise<ScrcpySessionInfo> {
     if (!isValidDeviceSerial(opts.serial)) {
       throw new Error('Serial do dispositivo inválido.');
     }
 
-    // Stop existing session on the same device
     if (this.sessions.has(opts.serial)) {
       this.stopSession(opts.serial);
     }
@@ -59,6 +62,12 @@ export class ScrcpyManager {
     if (opts.showTouches) args.push('--show-touches');
     if (opts.noAudio) args.push('--no-audio');
     if (opts.borderless) args.push('--window-borderless');
+    if (opts.noControl) args.push('--no-control');
+    if (opts.alwaysOnTop) args.push('--always-on-top');
+    if (opts.noClipboardAutosync) args.push('--no-clipboard-autosync');
+    if (opts.lockOrientation && ['0', '1', '2', '3'].includes(String(opts.lockOrientation))) {
+      args.push(`--lock-video-orientation=${opts.lockOrientation}`);
+    }
 
     let recordingPath: string | undefined;
     if (opts.recordFile) {
@@ -91,18 +100,42 @@ export class ScrcpyManager {
     proc.stdout?.on('data', appendLog);
     proc.stderr?.on('data', appendLog);
 
-    proc.on('error', (err) => {
-      info.logs.push(`Erro ao iniciar scrcpy: ${err.message}`);
-      this.sessions.delete(opts.serial);
-    });
-
-    proc.on('exit', (code) => {
-      info.logs.push(`scrcpy finalizado (código ${code ?? 0})`);
-      this.sessions.delete(opts.serial);
-    });
-
     this.sessions.set(opts.serial, { proc, info });
-    return info;
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resolve(info);
+        }
+      }, 650);
+
+      proc.on('error', (err) => {
+        info.logs.push(`Erro ao iniciar scrcpy: ${err.message}`);
+        this.sessions.delete(opts.serial);
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error(`Falha ao iniciar scrcpy: ${err.message}`));
+        }
+      });
+
+      proc.on('exit', (code) => {
+        info.logs.push(`scrcpy finalizado (código ${code ?? 0})`);
+        this.sessions.delete(opts.serial);
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          if (code === 0) {
+            resolve(info);
+          } else {
+            const detail = info.logs.slice(-4).join(' | ');
+            reject(new Error(`scrcpy encerrou prematuramente (código ${code ?? 1})${detail ? `: ${detail}` : ''}`));
+          }
+        }
+      });
+    });
   }
 
   stopSession(serial: string): boolean {

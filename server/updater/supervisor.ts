@@ -16,6 +16,9 @@ export interface SupervisorHandoff {
   toCommit: string;
   healthUrl: string;
   oldPid?: number;
+  expectedPort?: number;
+  runtimeCopyDir?: string;
+  systemdScopeUnit?: string;
   mode: 'systemd' | 'process';
   systemdService?: string;
   startCommand?: {
@@ -117,9 +120,16 @@ export interface HealthProbeResponse {
   pid?: number;
 }
 
+export interface HealthProbeOptions {
+  expectedPort?: number;
+  forbidPid?: number;
+  expectedPid?: number;
+}
+
 export async function probeHealth(
   healthUrl: string,
   expectedCommit: string,
+  opts?: HealthProbeOptions,
 ): Promise<{ healthy: boolean; body?: HealthProbeResponse; error?: string }> {
   try {
     const controller = new AbortController();
@@ -133,6 +143,34 @@ export async function probeHealth(
     const json = (await res.json()) as HealthProbeResponse;
     if (!json || json.ok !== true) {
       return { healthy: false, body: json, error: 'Resposta /api/health não retornou ok=true.' };
+    }
+    if (json.service && json.service !== 'adb-control-center') {
+      return {
+        healthy: false,
+        body: json,
+        error: `Serviço inesperado em /api/health (${json.service}).`,
+      };
+    }
+    if (opts?.expectedPort && Number(json.port) !== opts.expectedPort) {
+      return {
+        healthy: false,
+        body: json,
+        error: `Porta em /api/health (${json.port}) diverge da esperada (${opts.expectedPort}).`,
+      };
+    }
+    if (opts?.forbidPid && json.pid === opts.forbidPid) {
+      return {
+        healthy: false,
+        body: json,
+        error: `Processo antigo (PID ${opts.forbidPid}) ainda respondeu em /api/health.`,
+      };
+    }
+    if (opts?.expectedPid && json.pid && json.pid !== opts.expectedPid) {
+      return {
+        healthy: false,
+        body: json,
+        error: `PID em /api/health (${json.pid}) diverge do processo iniciado (${opts.expectedPid}).`,
+      };
     }
     if (expectedCommit && json.commit && json.commit !== expectedCommit) {
       return {
@@ -242,6 +280,22 @@ async function killProcessSafely(pid: number | undefined): Promise<void> {
   }
 }
 
+function cleanupRuntimeCopy(config: SupervisorHandoff): void {
+  if (!config.runtimeCopyDir) return;
+  const resolved = path.resolve(config.runtimeCopyDir);
+  if (
+    resolved !== path.resolve(config.appDir) &&
+    resolved !== path.resolve(config.backupDir) &&
+    resolved !== path.resolve(config.dataDir)
+  ) {
+    try {
+      fs.rmSync(resolved, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup failure
+    }
+  }
+}
+
 export async function runSupervisedRestart(config: SupervisorHandoff): Promise<SupervisorResult> {
   const startupTimeoutMs = config.startupTimeoutMs ?? 25000;
   const pollIntervalMs = config.pollIntervalMs ?? 300;
@@ -249,127 +303,140 @@ export async function runSupervisedRestart(config: SupervisorHandoff): Promise<S
   const store = new LocalStore(config.dataDir);
   const serviceName = config.systemdService || 'adb-control-center.service';
 
-  // 1. Wait for previous server process to release port cleanly
-  await waitForPidExit(config.oldPid, 10000);
-
-  let spawnedHandle: ReturnType<typeof spawnDetachedServer> | null = null;
-  let bootError = '';
-
-  // 2. Start or wait for systemd restart of the NEW commit
   try {
-    if (config.mode === 'systemd') {
-      await execFileAsync('systemctl', ['--user', 'restart', serviceName]);
-    } else {
-      spawnedHandle = spawnDetachedServer(config, config.toCommit);
+    // 1. Wait for previous server process to release port cleanly
+    await waitForPidExit(config.oldPid, 10000);
+
+    let spawnedHandle: ReturnType<typeof spawnDetachedServer> | null = null;
+    let bootError = '';
+
+    // 2. Start or wait for systemd restart of the NEW commit
+    try {
+      if (config.mode === 'systemd') {
+        await execFileAsync('systemctl', ['--user', 'restart', serviceName]);
+      } else {
+        spawnedHandle = spawnDetachedServer(config, config.toCommit);
+      }
+
+      const deadline = Date.now() + startupTimeoutMs;
+      while (Date.now() < deadline) {
+        if (spawnedHandle) {
+          const state = spawnedHandle.exited();
+          if (state.done) {
+            bootError = `Novo processo encerrou prematuramente com código ${state.code ?? 'desconhecido'}.`;
+            break;
+          }
+        }
+
+        const probe = await probeHealth(config.healthUrl, config.toCommit, {
+          expectedPort: config.expectedPort,
+          forbidPid: config.oldPid,
+          expectedPid: spawnedHandle?.pid,
+        });
+        if (probe.healthy) {
+          // Success! Update store and clear pending verification / any prior failed marker on this commit
+          store.clearFailedCommit(config.toCommit);
+          store.updateUpdaterState({ pendingVerification: null });
+          store.addUpdaterHistory({
+            id: `upd-${Date.now()}`,
+            timestamp: new Date().toISOString(),
+            fromCommit: config.fromCommit,
+            toCommit: config.toCommit,
+            status: 'success',
+            message: `Atualizado e validado em /api/health (${config.fromCommit.slice(0, 7)} → ${config.toCommit.slice(0, 7)}).`,
+            changelog: config.changelog || [],
+            durationMs: Math.max(0, Date.now() - startedMs),
+          });
+          return {
+            ok: true,
+            rolledBack: false,
+            restoredHealthy: false,
+            activeCommit: probe.body?.commit ?? config.toCommit,
+          };
+        }
+
+        bootError = probe.error || 'Timeout aguardando /api/health da nova versão.';
+        await sleep(pollIntervalMs);
+      }
+    } catch (err) {
+      bootError = err instanceof Error ? err.message : 'Falha ao inicializar nova versão.';
     }
 
-    const deadline = Date.now() + startupTimeoutMs;
-    while (Date.now() < deadline) {
-      if (spawnedHandle) {
-        const state = spawnedHandle.exited();
-        if (state.done) {
-          bootError = `Novo processo encerrou prematuramente com código ${state.code ?? 'desconhecido'}.`;
+    // 3. Boot or health validation failed -> STOP broken process and perform FULL ROLLBACK
+    const failedNewPid = spawnedHandle?.pid;
+    if (config.mode === 'systemd') {
+      await execFileAsync('systemctl', ['--user', 'stop', serviceName]).catch(() => undefined);
+    } else if (failedNewPid) {
+      await killProcessSafely(failedNewPid);
+    }
+
+    try {
+      await restoreFromBackup(config.appDir, config.backupDir, config.fromCommit);
+    } catch (restoreErr) {
+      const restoreMsg = restoreErr instanceof Error ? restoreErr.message : 'Falha ao restaurar backup.';
+      store.recordFailedCommit(config.toCommit, `${bootError} | Erro no rollback: ${restoreMsg}`);
+      store.updateUpdaterState({ pendingVerification: null });
+      return {
+        ok: false,
+        rolledBack: false,
+        restoredHealthy: false,
+        error: `${bootError} | ${restoreMsg}`,
+      };
+    }
+
+    // Record rollback & block the failed commit to prevent infinite update/rollback loops
+    store.recordFailedCommit(config.toCommit, bootError);
+    store.updateUpdaterState({ pendingVerification: null });
+    store.addUpdaterHistory({
+      id: `upd-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      fromCommit: config.fromCommit,
+      toCommit: config.toCommit,
+      status: 'rolled_back',
+      message: `Rollback automático após falha de inicialização/health-check: ${bootError}`,
+      changelog: config.changelog || [],
+      durationMs: Math.max(0, Date.now() - startedMs),
+    });
+
+    // 4. Restart the RESTORED previous version and confirm its /api/health matches fromCommit
+    let restoredHealthy = false;
+    let restoredHandle: ReturnType<typeof spawnDetachedServer> | null = null;
+
+    try {
+      if (config.mode === 'systemd') {
+        await execFileAsync('systemctl', ['--user', 'start', serviceName]);
+      } else {
+        restoredHandle = spawnDetachedServer(config, config.fromCommit);
+      }
+
+      const rollbackDeadline = Date.now() + startupTimeoutMs;
+      while (Date.now() < rollbackDeadline) {
+        if (restoredHandle?.exited().done) break;
+        const probe = await probeHealth(config.healthUrl, config.fromCommit, {
+          expectedPort: config.expectedPort,
+          forbidPid: failedNewPid,
+          expectedPid: restoredHandle?.pid,
+        });
+        if (probe.healthy) {
+          restoredHealthy = true;
           break;
         }
+        await sleep(pollIntervalMs);
       }
-
-      const probe = await probeHealth(config.healthUrl, config.toCommit);
-      if (probe.healthy) {
-        // Success! Update store and clear pending verification / any prior failed marker on this commit
-        store.clearFailedCommit(config.toCommit);
-        store.updateUpdaterState({ pendingVerification: null });
-        store.addUpdaterHistory({
-          id: `upd-${Date.now()}`,
-          timestamp: new Date().toISOString(),
-          fromCommit: config.fromCommit,
-          toCommit: config.toCommit,
-          status: 'success',
-          message: `Atualizado e validado em /api/health (${config.fromCommit.slice(0, 7)} → ${config.toCommit.slice(0, 7)}).`,
-          changelog: config.changelog || [],
-          durationMs: Math.max(0, Date.now() - startedMs),
-        });
-        return {
-          ok: true,
-          rolledBack: false,
-          restoredHealthy: false,
-          activeCommit: probe.body?.commit ?? config.toCommit,
-        };
-      }
-
-      bootError = probe.error || 'Timeout aguardando /api/health da nova versão.';
-      await sleep(pollIntervalMs);
+    } catch {
+      restoredHealthy = false;
     }
-  } catch (err) {
-    bootError = err instanceof Error ? err.message : 'Falha ao inicializar nova versão.';
-  }
 
-  // 3. Boot or health validation failed -> STOP broken process and perform FULL ROLLBACK
-  if (config.mode === 'systemd') {
-    await execFileAsync('systemctl', ['--user', 'stop', serviceName]).catch(() => undefined);
-  } else if (spawnedHandle?.pid) {
-    await killProcessSafely(spawnedHandle.pid);
-  }
-
-  try {
-    await restoreFromBackup(config.appDir, config.backupDir, config.fromCommit);
-  } catch (restoreErr) {
-    const restoreMsg = restoreErr instanceof Error ? restoreErr.message : 'Falha ao restaurar backup.';
-    store.recordFailedCommit(config.toCommit, `${bootError} | Erro no rollback: ${restoreMsg}`);
-    store.updateUpdaterState({ pendingVerification: null });
     return {
       ok: false,
-      rolledBack: false,
-      restoredHealthy: false,
-      error: `${bootError} | ${restoreMsg}`,
+      rolledBack: true,
+      restoredHealthy,
+      activeCommit: restoredHealthy ? config.fromCommit : null,
+      error: bootError,
     };
+  } finally {
+    cleanupRuntimeCopy(config);
   }
-
-  // Record rollback & block the failed commit to prevent infinite update/rollback loops
-  store.recordFailedCommit(config.toCommit, bootError);
-  store.updateUpdaterState({ pendingVerification: null });
-  store.addUpdaterHistory({
-    id: `upd-${Date.now()}`,
-    timestamp: new Date().toISOString(),
-    fromCommit: config.fromCommit,
-    toCommit: config.toCommit,
-    status: 'rolled_back',
-    message: `Rollback automático após falha de inicialização/health-check: ${bootError}`,
-    changelog: config.changelog || [],
-    durationMs: Math.max(0, Date.now() - startedMs),
-  });
-
-  // 4. Restart the RESTORED previous version and confirm its /api/health matches fromCommit
-  let restoredHealthy = false;
-  let restoredHandle: ReturnType<typeof spawnDetachedServer> | null = null;
-
-  try {
-    if (config.mode === 'systemd') {
-      await execFileAsync('systemctl', ['--user', 'start', serviceName]);
-    } else {
-      restoredHandle = spawnDetachedServer(config, config.fromCommit);
-    }
-
-    const rollbackDeadline = Date.now() + startupTimeoutMs;
-    while (Date.now() < rollbackDeadline) {
-      if (restoredHandle?.exited().done) break;
-      const probe = await probeHealth(config.healthUrl, config.fromCommit);
-      if (probe.healthy) {
-        restoredHealthy = true;
-        break;
-      }
-      await sleep(pollIntervalMs);
-    }
-  } catch {
-    restoredHealthy = false;
-  }
-
-  return {
-    ok: false,
-    rolledBack: true,
-    restoredHealthy,
-    activeCommit: restoredHealthy ? config.fromCommit : null,
-    error: bootError,
-  };
 }
 
 async function main() {

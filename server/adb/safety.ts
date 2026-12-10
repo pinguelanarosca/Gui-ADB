@@ -110,10 +110,22 @@ export function isValidPermissionName(perm: string): boolean {
   return VALID_PERMISSION_REGEX.test(perm) && perm.length > 3 && perm.length <= 200;
 }
 
+export function quotePosixShellArg(arg: string): string {
+  return `'${String(arg).replace(/'/g, `'\\''`)}'`;
+}
+
 export function isSafeAndroidPath(androidPath: string): boolean {
   if (!androidPath || !androidPath.startsWith('/')) return false;
-  if (androidPath.includes('\0') || androidPath.includes('..')) return false;
+  if (/[\x00-\x1f\x7f]/.test(androidPath)) return false;
+  const segments = androidPath.split('/');
+  if (segments.some((seg) => seg === '..')) return false;
   return true;
+}
+
+export function isSafeUserName(name: string): boolean {
+  const trimmed = name.trim();
+  if (!trimmed || trimmed.length > 40) return false;
+  return /^[a-zA-Z0-9À-ÿ _.-]+$/.test(trimmed);
 }
 
 export function isSafeCleanPath(androidPath: string): boolean {
@@ -139,17 +151,17 @@ export function isSafeCleanPath(androidPath: string): boolean {
 
 /**
  * Validates and tokenizes an ADB command for the integrated terminal without spawning a shell.
- * Rejects shell operators (; | & $ ` > < \n) and ensures only `adb` invocations are run.
+ * Rejects shell operators (; | & $ ` > < ( ) \n \) and ensures only `adb` invocations are run.
  */
 export function parseSafeAdbCommand(rawInput: string): { ok: true; args: string[] } | { ok: false; error: string } {
   const trimmed = rawInput.trim();
   if (!trimmed) {
     return { ok: false, error: 'Comando vazio.' };
   }
-  if (/[;|&$`><\r\n\\]/.test(trimmed)) {
+  if (/[;|&$`><()\r\n\\]/.test(trimmed)) {
     return {
       ok: false,
-      error: 'Operadores de shell (;, |, &, $, `, >, <) são bloqueados por segurança no Terminal ADB.',
+      error: 'Operadores de shell (;, |, &, $, `, >, <, (, )) são bloqueados por segurança no Terminal ADB.',
     };
   }
 

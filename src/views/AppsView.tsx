@@ -3,6 +3,7 @@ import {
   Download,
   Info,
   Package,
+  Play,
   Power,
   RefreshCw,
   RotateCcw,
@@ -14,12 +15,13 @@ import {
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api/client';
 import { ConfirmBatchModal } from '../components/ConfirmBatchModal';
-import { AppCategory, AppPermissionInfo, InstalledApp, OperationType } from '../types/adb';
+import { AppCategory, AppPermissionInfo, InstalledApp, OperationJob, OperationType } from '../types/adb';
 
 interface AppsViewProps {
   serial: string | null;
   userId: number;
   protectEssential: boolean;
+  lastCompletedJob?: OperationJob | null;
   onJobEnqueued: () => void;
 }
 
@@ -30,6 +32,7 @@ export const AppsView: React.FC<AppsViewProps> = ({
   serial,
   userId,
   protectEssential,
+  lastCompletedJob,
   onJobEnqueued,
 }) => {
   const [apps, setApps] = useState<InstalledApp[]>([]);
@@ -44,6 +47,7 @@ export const AppsView: React.FC<AppsViewProps> = ({
   const [inspectPkg, setInspectPkg] = useState<InstalledApp | null>(null);
   const [inspectDetails, setInspectDetails] = useState<Record<string, string> | null>(null);
   const [inspectPerms, setInspectPerms] = useState<AppPermissionInfo[]>([]);
+  const [loadingInspect, setLoadingInspect] = useState(false);
 
   const [installingApk, setInstallingApk] = useState(false);
   const [installMessage, setInstallMessage] = useState<string | null>(null);
@@ -77,6 +81,16 @@ export const AppsView: React.FC<AppsViewProps> = ({
   useEffect(() => {
     void loadApps();
   }, [serial, userId]);
+
+  useEffect(() => {
+    if (
+      lastCompletedJob &&
+      lastCompletedJob.deviceSerial === serial &&
+      ['app_uninstall', 'app_disable', 'app_enable', 'app_restore'].includes(lastCompletedJob.type)
+    ) {
+      void loadApps();
+    }
+  }, [lastCompletedJob]);
 
   const filteredApps = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -153,23 +167,45 @@ export const AppsView: React.FC<AppsViewProps> = ({
     setInspectPkg(app);
     setInspectDetails(null);
     setInspectPerms([]);
+    setLoadingInspect(true);
     try {
       const res = await api.getAppDetails(serial, app.packageName);
-      setInspectDetails(res.details);
+      setInspectDetails(res.details || {});
       setInspectPerms(res.permissions);
     } catch {
       setInspectDetails({});
+    } finally {
+      setLoadingInspect(false);
+    }
+  };
+
+  const handleLaunch = async (packageName: string) => {
+    if (!serial) return;
+    try {
+      const res = await api.launchApp(serial, packageName, userId);
+      setInstallMessage(res.ok ? `Aplicativo ${packageName} iniciado no dispositivo.` : res.output);
+    } catch (err) {
+      setInstallMessage(err instanceof Error ? err.message : 'Não foi possível abrir o aplicativo.');
     }
   };
 
   const handleApkUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file || !serial) return;
+    const files = Array.from(e.target.files || []);
+    if (files.length === 0 || !serial) return;
     setInstallingApk(true);
     setInstallMessage(null);
     try {
-      const res = await api.installApk(serial, file, userId);
-      setInstallMessage(res.ok ? `APK "${file.name}" instalado com sucesso no perfil ${userId}.` : res.output);
+      const res =
+        files.length > 1
+          ? await api.installApksMultiple(serial, files, userId)
+          : await api.installApk(serial, files[0], userId);
+      setInstallMessage(
+        res.ok
+          ? files.length > 1
+            ? `Split APKs (${files.length} arquivos) instalados com sucesso no perfil ${userId}.`
+            : `APK "${files[0].name}" instalado com sucesso no perfil ${userId}.`
+          : res.output,
+      );
       await loadApps();
     } catch (err) {
       setInstallMessage(err instanceof Error ? err.message : 'Erro ao instalar APK.');
@@ -277,7 +313,6 @@ export const AppsView: React.FC<AppsViewProps> = ({
     setPendingBatch(null);
     setSelected(new Set());
     onJobEnqueued();
-    setTimeout(() => void loadApps(), 1200);
   };
 
   const categoryLabel = (cat: AppCategory) => {
@@ -341,6 +376,7 @@ export const AppsView: React.FC<AppsViewProps> = ({
             ref={fileInputRef}
             type="file"
             accept=".apk"
+            multiple
             className="hidden"
             onChange={handleApkUpload}
           />
@@ -351,7 +387,7 @@ export const AppsView: React.FC<AppsViewProps> = ({
             className="inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-violet-500 disabled:opacity-50 whitespace-nowrap"
           >
             <Upload className="h-3.5 w-3.5" />
-            {installingApk ? 'Instalando APK...' : 'Instalar APK'}
+            {installingApk ? 'Instalando APK...' : 'Instalar APK(s)'}
           </button>
           <button
             type="button"
@@ -555,6 +591,17 @@ export const AppsView: React.FC<AppsViewProps> = ({
                         </span>
                       </td>
                       <td className="px-4 py-2.5 text-right whitespace-nowrap space-x-1.5">
+                        {app.installedForUser && app.enabled && (
+                          <button
+                            type="button"
+                            onClick={() => void handleLaunch(app.packageName)}
+                            title="Abrir aplicativo no dispositivo"
+                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-600/15 px-2 py-1 text-[11px] text-emerald-300 hover:bg-emerald-600/25"
+                          >
+                            <Play className="h-3 w-3" />
+                            Abrir
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => handleInspect(app)}
@@ -619,7 +666,9 @@ export const AppsView: React.FC<AppsViewProps> = ({
             <div className="space-y-1.5 text-xs border-t border-white/[0.06] pt-3">
               <div className="flex justify-between">
                 <span className="text-slate-400">Versão:</span>
-                <span className="font-mono text-slate-200">{inspectDetails?.versionName || 'Carregando...'}</span>
+                <span className="font-mono text-slate-200">
+                  {loadingInspect ? 'Carregando...' : inspectDetails?.versionName || 'N/D'}
+                </span>
               </div>
               <div className="flex justify-between">
                 <span className="text-slate-400">Version Code:</span>

@@ -1,17 +1,23 @@
-import { AlertTriangle, CheckSquare, RefreshCw, ShieldCheck, Sparkles, Trash2 } from 'lucide-react';
+import { CheckSquare, RefreshCw, ShieldCheck, Sparkles } from 'lucide-react';
 import React, { useEffect, useState } from 'react';
 import { api } from '../api/client';
 import { ConfirmBatchModal } from '../components/ConfirmBatchModal';
-import { CleanableCategory } from '../types/adb';
+import { CleanableCategory, OperationJob } from '../types/adb';
 import { formatBytes } from '../utils/formatters';
 
 interface CleanerViewProps {
   serial: string | null;
   userId: number;
+  lastCompletedJob?: OperationJob | null;
   onJobEnqueued: () => void;
 }
 
-export const CleanerView: React.FC<CleanerViewProps> = ({ serial, userId, onJobEnqueued }) => {
+export const CleanerView: React.FC<CleanerViewProps> = ({
+  serial,
+  userId,
+  lastCompletedJob,
+  onJobEnqueued,
+}) => {
   const [categories, setCategories] = useState<CleanableCategory[]>([]);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set(['system_trim_caches', 'thumbnails']));
   const [loading, setLoading] = useState(false);
@@ -32,6 +38,16 @@ export const CleanerView: React.FC<CleanerViewProps> = ({ serial, userId, onJobE
     void scan();
   }, [serial]);
 
+  useEffect(() => {
+    if (
+      lastCompletedJob &&
+      lastCompletedJob.deviceSerial === serial &&
+      (lastCompletedJob.type === 'clean_paths' || lastCompletedJob.type === 'clean_trim_caches')
+    ) {
+      void scan();
+    }
+  }, [lastCompletedJob]);
+
   const toggle = (id: string) => {
     setSelectedIds((prev) => {
       const next = new Set(prev);
@@ -50,7 +66,8 @@ export const CleanerView: React.FC<CleanerViewProps> = ({ serial, userId, onJobE
       if (cat.id === 'system_trim_caches') targets.push('__trim_caches__');
       else if (cat.id === 'thumbnails') targets.push('__thumbnails__');
       else if (cat.id === 'empty_dirs') targets.push('__empty_dirs__');
-      else targets.push(...cat.samplePaths);
+      else if (cat.id === 'temp_logs') targets.push('__temp_logs__');
+      else targets.push(...(cat.allPaths || cat.samplePaths));
     }
     return targets;
   };
@@ -70,7 +87,6 @@ export const CleanerView: React.FC<CleanerViewProps> = ({ serial, userId, onJobE
     });
     setConfirmOpen(false);
     onJobEnqueued();
-    setTimeout(() => void scan(), 1500);
   };
 
   if (!serial) {
@@ -154,8 +170,10 @@ export const CleanerView: React.FC<CleanerViewProps> = ({ serial, userId, onJobE
                       {p}
                     </div>
                   ))}
-                  {cat.samplePaths.length > 6 && (
-                    <div className="text-slate-500">... +{cat.samplePaths.length - 6} amostra(s)</div>
+                  {cat.itemCount > 6 && (
+                    <div className="text-slate-500">
+                      ... +{cat.itemCount - 6} item(ns) neste escopo{cat.truncated ? ' (lista detalhada truncada na prévia)' : ''}
+                    </div>
                   )}
                 </div>
               )}

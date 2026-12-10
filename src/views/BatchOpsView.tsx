@@ -1,15 +1,18 @@
-import { ArrowLeftRight, CheckCircle2, Layers, Play, X, XCircle } from 'lucide-react';
+import { ArrowLeftRight, CheckCircle2, Layers, Pause, Play, RotateCw, X, XCircle } from 'lucide-react';
 import React, { useState } from 'react';
 import { api } from '../api/client';
 import { ConfirmBatchModal } from '../components/ConfirmBatchModal';
 import { OperationJob, OperationType } from '../types/adb';
-import { translateOperationStatus } from '../utils/formatters';
+import { formatDuration, translateOperationStatus } from '../utils/formatters';
 
 interface BatchOpsViewProps {
   serial: string | null;
   userId: number;
   activeJobs: OperationJob[];
   recentJobs: OperationJob[];
+  queuePaused?: boolean;
+  onPauseResume?: () => void;
+  onRetryJob?: (id: string) => void;
   onCancelJob: (id: string) => void;
   onJobEnqueued: () => void;
 }
@@ -19,6 +22,9 @@ export const BatchOpsView: React.FC<BatchOpsViewProps> = ({
   userId,
   activeJobs,
   recentJobs,
+  queuePaused = false,
+  onPauseResume,
+  onRetryJob,
   onCancelJob,
   onJobEnqueued,
 }) => {
@@ -128,14 +134,30 @@ export const BatchOpsView: React.FC<BatchOpsViewProps> = ({
 
       {/* Live Queue & Detailed Item Results */}
       <div className="lg:col-span-7 rounded-2xl border border-white/[0.07] bg-[#121420] p-5 space-y-4">
-        <div className="flex items-center justify-between">
+        <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 text-sm font-bold text-white">
             <ArrowLeftRight className="h-4 w-4 text-sky-400" />
             Monitor da Fila de Execução
           </div>
-          <span className="text-xs text-slate-400 tabular-nums">
-            {activeJobs.length} ativa(s)
-          </span>
+          <div className="flex items-center gap-2.5">
+            <span className="text-xs text-slate-400 tabular-nums">
+              {activeJobs.length} ativa(s){queuePaused ? ' · Pausada' : ''}
+            </span>
+            {onPauseResume && (
+              <button
+                type="button"
+                onClick={onPauseResume}
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-medium ${
+                  queuePaused
+                    ? 'border-emerald-500/30 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
+                    : 'border-amber-500/30 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25'
+                }`}
+              >
+                {queuePaused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+                {queuePaused ? 'Retomar Fila' : 'Pausar Fila'}
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="space-y-3 max-h-[600px] overflow-y-auto">
@@ -151,6 +173,9 @@ export const BatchOpsView: React.FC<BatchOpsViewProps> = ({
                     <div className="text-xs font-bold text-white">{job.title}</div>
                     <div className="text-[11px] text-slate-400 font-mono mt-0.5">
                       Dispositivo: {job.deviceSerial} · Usuário {job.userId} · {job.completedItems}/{job.totalItems}
+                      {job.status === 'running' && typeof job.estimatedRemainingMs === 'number' && job.estimatedRemainingMs > 0
+                        ? ` · ETA ~${formatDuration(Math.max(1, Math.round(job.estimatedRemainingMs / 1000)))}`
+                        : ''}
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
@@ -167,6 +192,18 @@ export const BatchOpsView: React.FC<BatchOpsViewProps> = ({
                         Cancelar
                       </button>
                     )}
+                    {onRetryJob &&
+                      (job.status === 'failed' || job.status === 'partial' || job.status === 'cancelled') &&
+                      Boolean(job.queuedItems?.length) && (
+                        <button
+                          type="button"
+                          onClick={() => onRetryJob(job.id)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2 py-1 text-[11px] text-sky-300 hover:bg-sky-500/20"
+                        >
+                          <RotateCw className="h-3 w-3" />
+                          Reexecutar falhos
+                        </button>
+                      )}
                   </div>
                 </div>
 
