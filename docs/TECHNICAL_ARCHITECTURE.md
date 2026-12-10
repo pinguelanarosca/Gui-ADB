@@ -35,23 +35,27 @@ Pipeline autônomo completo: **detectar → baixar em staging → atualizar depe
 
 1. **Verificação Automática e Periódica**: Habilitado por padrão (`autoUpdateEnabled: true`), verifica na inicialização e conforme intervalo configurável (`checkIntervalMinutes`), comparando `git rev-parse HEAD` com `<remote>/<branch>` independentemente de mudança na versão do `package.json`.
 2. **Proteção de Alterações Locais**: Verifica `git status --porcelain`; caso existam alterações locais não versionadas, aborta silenciosamente a substituição e alerta na interface.
-3. **Ambiente Isolado (Staging)**: Extrai o commit remoto para `.updater-staging/`, detecta alterações em `package.json`/`package-lock.json` para rodar `npm ci`/`npm install`, executa `npm run build` e valida os artefatos gerados antes de tocar na instalação ativa.
+3. **Ambiente Isolado (Staging)**: Extrai o commit remoto para `.updater-staging/`, detecta alterações em `package.json`, `package-lock.json` ou `bun.lock` para rodar instalação reproduzível (`npm ci` ou `bun install --frozen-lockfile`), executa `npm run build` e valida os artefatos gerados antes de tocar na instalação ativa.
 4. **Drenagem de Operações ADB**: Se houver operações ADB ativas ou na fila (`opQueue.getActiveCount() > 0`), entra no estado `waiting_adb` e aguarda `opQueue.waitUntilIdle()` antes de instalar e reiniciar.
-5. **Preservação de Dados & Rollback Automático**: Copia a última versão funcional para `.updater-backup/` preservando `data/` (configurações, histórico e favoritos). Caso a instalação ou a inicialização da nova versão falhe, executa `performRollback()` restaurando os arquivos e o commit anterior automaticamente.
-6. **Reinicialização Autônoma sem Terminal**: Em Ubuntu com `systemd --user` (`ADB_CC_MANAGED_BY_SYSTEMD=1`), encerra o processo limpo após validação para que o `systemd` reinicie a nova versão automaticamente, ou reinicia em processo desacoplado (`detached: true`) sem abrir janela de terminal.
-7. **Repositório Oficial Padrão**: Configurado por padrão para `https://github.com/pinguelanarosca/Gui-ADB.git` (branch `main`), tanto no armazenamento inicial (`server/storage.ts`) quanto no instalador Ubuntu.
+5. **Backup Integral & Supervisor Externo (`server/updater/supervisor.ts`)**: Copia a última versão funcional (código, `dist/` e `node_modules/` quando há alteração de dependências) para `.updater-backup/` preservando `data/`. Ao reiniciar (`systemd --user` ou processo desacoplado), um supervisor externo aguarda o encerramento do processo antigo, inicia a nova versão e consulta `/api/health` verificando `ok === true` e correspondência exata com `toCommit`.
+6. **Rollback Completo & Proteção Anti-Loop**: Caso o novo processo encerre prematuramente, falhe no timeout ou retorne commit divergente em `/api/health`, o supervisor restaura código, `dist/`, `node_modules/` anteriores e `git reset --hard <fromCommit>`, reinicia a versão funcional anterior validando `/api/health` e registra o commit falho em `failedCommits` (`LocalStore`) para impedir ciclos infinitos de atualização/rollback.
+7. **Repositório Oficial Padrão**: Configurado exclusivamente por padrão para `https://github.com/pinguelanarosca/Gui-ADB.git` (branch `main`), tanto no armazenamento inicial (`server/storage.ts`) quanto no instalador Ubuntu.
 
 ---
 
-## 5. Instalador e Desinstalador Automatizados para Ubuntu
+## 5. Instalador, Portas e Desinstalador para Ubuntu
 
+- **Portas & Sincronização (`server/network/portManager.ts`)**:
+  - Porta padrão desktop: **3040** (`127.0.0.1:3040`).
+  - Antes da instalação, verifica disponibilidade TCP real em `127.0.0.1` e seleciona automaticamente a próxima porta livre (`3041..3100`) em caso de conflito com outro serviço.
+  - Persiste a porta escolhida em `data/runtime-port` e mantém sincronizados serviço `systemd --user`, lançador `~/.local/bin/adb-control-center`, backend (`server.ts`) e verificações do supervisor/atualizador.
 - **Instalador (`install.sh` / `scripts/install-ubuntu.sh`)**:
-  - Instala pacotes de sistema ausentes via `apt-get` (`android-tools-adb`, `scrcpy`, `git`, `curl`, `rsync`, `ca-certificates`) e `Node.js 20 LTS` quando ausente ou inferior à versão 20.
-  - Configura regras `udev` (`/etc/udev/rules.d/51-android.rules`) e adiciona o usuário ao grupo `plugdev` para acesso USB sem `root`.
-  - Copia ou clona o código para `~/.local/share/adb-control-center/app`, configura o remoto `origin` como `https://github.com/pinguelanarosca/Gui-ADB.git`, executa `npm ci`/`npm install` e `npm run build`.
-  - Instala o ícone SVG, o atalho `.desktop` no menu de aplicativos, os comandos `~/.local/bin/adb-control-center` e `~/.local/bin/adb-control-center-uninstall`, e o serviço `systemd --user` vinculado a `127.0.0.1:3040`.
-  - Inicia `adb start-server` e o serviço da aplicação, validando `/api/health` ao final.
+  - Instala pacotes de sistema (`android-tools-adb`, `scrcpy`, `git`, `curl`, `ca-certificates` e `android-sdk-platform-tools-common` quando disponível no `apt`) e valida compatibilidade estrita do Node.js com `engines.node` (`^20.19.0 || >=22.12.0`), instalando Node.js 22 LTS se necessário e validando as dependências após a instalação.
+  - Aplica regras `udev` com menor privilégio: nunca sobrescreve regras existentes (`51-android.rules` de pacotes ou usuário); somente quando ausentes, grava `/etc/udev/rules.d/51-adb-control-center-android.rules` com IDs de fabricantes Android específicos (`MODE="0660", GROUP="plugdev", TAG+="uaccess"`).
+  - Obtém o código via `git clone` limpo sem criar commits artificiais nem alterar permissões de scripts versionados, instala via `npm ci` (`package-lock.json`) ou `bun install --frozen-lockfile` (`bun.lock`), executa `npm run lint` e `npm run build` e verifica árvore Git limpa (`git status --porcelain`).
+  - Só conclui com sucesso após validar o serviço ativo e `GET /api/health` retornando `ok: true` na porta configurada.
 - **Desinstalador (`uninstall.sh` / `scripts/uninstall-ubuntu.sh`)**:
-  - Interrompe e desabilita o serviço `systemd --user` e processos do servidor em execução.
-  - Remove serviço, atalho `.desktop`, ícone, executáveis em `~/.local/bin`, temporários em `/tmp/adb-control-center-uploads` e todo o diretório `~/.local/share/adb-control-center` (suporta `--keep-data` para preservar `data/` e `--all`/`--purge-system` para remover a regra `udev` gerenciada).
+  - Interrompe e desabilita serviço `systemd --user` e processos do servidor/supervisor da aplicação, preservando dependências compartilhadas (`adb`, `scrcpy`, `git`, `nodejs` e regras `udev` não exclusivas).
+  - Remove serviço, executáveis, `.desktop`, ícone, cache, `/tmp/adb-control-center-uploads`, regra `udev` exclusiva da aplicação (`51-adb-control-center-android.rules`) e `~/.local/share/adb-control-center` (suporta `--keep-data` para preservar `data/`), validando ausência de resíduos ao final.
+
 

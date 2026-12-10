@@ -358,3 +358,21 @@ test('Repositório padrão de atualizações aponta para pinguelanarosca/Gui-ADB
   const loaded = new LocalStore(tmpDir);
   assert.equal(loaded.getSettings().updater.repoUrl, 'https://github.com/pinguelanarosca/Gui-ADB.git');
 });
+
+test('filterDirtyLines ignora arquivos gerados pela aplicação e detecta alterações reais em arquivos versionados', async () => {
+  const { filterDirtyLines } = await import('./gitUpdater');
+  const output = [
+    '?? data/adb-control-center.json',
+    '?? data/runtime-port',
+    '?? dist/index.html',
+    '?? node_modules/vite/package.json',
+    '?? .updater-staging/foo',
+    '?? .updater-backup/bar',
+    '?? server.log',
+    ' M scripts/install-ubuntu.sh',
+    ' M server.ts',
+  ].join('\n');
+
+  const dirty = filterDirtyLines(output);
+  assert.deepEqual(dirty, [' M scripts/install-ubuntu.sh', ' M server.ts']);
+});

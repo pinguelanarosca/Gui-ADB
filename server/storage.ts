@@ -3,11 +3,21 @@ import os from 'os';
 import path from 'path';
 import {
   AppSettings,
+  FailedCommitRecord,
+  GitCommitInfo,
   OperationJob,
   TerminalFavorite,
   TerminalHistoryEntry,
   UpdaterHistoryEntry,
 } from './types';
+
+export interface PendingVerificationState {
+  fromCommit: string;
+  toCommit: string;
+  startedAt: string;
+  changelog: GitCommitInfo[];
+  backupDir: string;
+}
 
 export interface PersistedDatabase {
   settings: AppSettings;
@@ -18,6 +28,8 @@ export interface PersistedDatabase {
   updaterState: {
     lastCheckedAt: string | null;
     lastGoodBackupPath: string | null;
+    failedCommits: FailedCommitRecord[];
+    pendingVerification: PendingVerificationState | null;
   };
 }
 
@@ -79,6 +91,7 @@ export const DEFAULT_FAVORITES: TerminalFavorite[] = [
 ];
 
 export const DEFAULT_UPDATER_REPO_URL = 'https://github.com/pinguelanarosca/Gui-ADB.git';
+export const DEFAULT_UPDATER_BRANCH = 'main';
 
 export function createDefaultDb(): PersistedDatabase {
   return {
@@ -92,7 +105,7 @@ export function createDefaultDb(): PersistedDatabase {
         checkIntervalMinutes: 30,
         remoteName: 'origin',
         repoUrl: DEFAULT_UPDATER_REPO_URL,
-        branch: 'main',
+        branch: DEFAULT_UPDATER_BRANCH,
       },
     },
     operationHistory: [],
@@ -102,18 +115,46 @@ export function createDefaultDb(): PersistedDatabase {
     updaterState: {
       lastCheckedAt: null,
       lastGoodBackupPath: null,
+      failedCommits: [],
+      pendingVerification: null,
     },
   };
 }
 
 export class LocalStore {
+  private dataDir: string;
   private dbPath: string;
   private data: PersistedDatabase;
 
   constructor(dataDir = getDataDir()) {
+    this.dataDir = dataDir;
     fs.mkdirSync(dataDir, { recursive: true });
     this.dbPath = path.join(dataDir, 'adb-control-center.json');
     this.data = this.load();
+  }
+
+  getDataDirectory(): string {
+    return this.dataDir;
+  }
+
+  getRuntimePort(fallbackPort: number): number {
+    try {
+      const portFile = path.join(this.dataDir, 'runtime-port');
+      if (fs.existsSync(portFile)) {
+        const parsed = Number(fs.readFileSync(portFile, 'utf-8').trim());
+        if (Number.isInteger(parsed) && parsed >= 1024 && parsed <= 65535) {
+          return parsed;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return fallbackPort;
+  }
+
+  setRuntimePort(port: number): void {
+    if (!Number.isInteger(port) || port < 1024 || port > 65535) return;
+    fs.writeFileSync(path.join(this.dataDir, 'runtime-port'), String(port), 'utf-8');
   }
 
   private load(): PersistedDatabase {
@@ -132,6 +173,10 @@ export class LocalStore {
       if (!mergedUpdater.repoUrl) {
         mergedUpdater.repoUrl = DEFAULT_UPDATER_REPO_URL;
       }
+      if (!mergedUpdater.branch) {
+        mergedUpdater.branch = DEFAULT_UPDATER_BRANCH;
+      }
+      const rawUpdaterState: Partial<PersistedDatabase['updaterState']> = parsed.updaterState || {};
       return {
         settings: {
           ...defaults.settings,
@@ -147,7 +192,9 @@ export class LocalStore {
         updaterHistory: Array.isArray(parsed.updaterHistory) ? parsed.updaterHistory : [],
         updaterState: {
           ...defaults.updaterState,
-          ...(parsed.updaterState || {}),
+          ...rawUpdaterState,
+          failedCommits: Array.isArray(rawUpdaterState.failedCommits) ? rawUpdaterState.failedCommits : [],
+          pendingVerification: rawUpdaterState.pendingVerification ?? null,
         },
       };
     } catch {
@@ -251,6 +298,36 @@ export class LocalStore {
 
   updateUpdaterState(state: Partial<PersistedDatabase['updaterState']>): void {
     this.data.updaterState = { ...this.data.updaterState, ...state };
+    this.save();
+  }
+
+  recordFailedCommit(commit: string, reason: string): void {
+    if (!commit) return;
+    const existing = this.data.updaterState.failedCommits.find((f) => f.commit === commit);
+    if (existing) {
+      existing.failedAt = new Date().toISOString();
+      existing.reason = reason;
+      existing.attempts += 1;
+    } else {
+      this.data.updaterState.failedCommits = [
+        {
+          commit,
+          failedAt: new Date().toISOString(),
+          reason,
+          attempts: 1,
+        },
+        ...this.data.updaterState.failedCommits,
+      ].slice(0, 30);
+    }
+    this.save();
+  }
+
+  getFailedCommit(commit: string): FailedCommitRecord | undefined {
+    return this.data.updaterState.failedCommits.find((f) => f.commit === commit);
+  }
+
+  clearFailedCommit(commit: string): void {
+    this.data.updaterState.failedCommits = this.data.updaterState.failedCommits.filter((f) => f.commit !== commit);
     this.save();
   }
 }

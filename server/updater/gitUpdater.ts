@@ -3,8 +3,11 @@ import { EventEmitter } from 'events';
 import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
-import { LocalStore } from '../storage';
+import { DEFAULT_UPDATER_BRANCH, DEFAULT_UPDATER_REPO_URL, LocalStore } from '../storage';
 import { GitCommitInfo, UpdaterConfig, UpdaterPhase, UpdaterStatus } from '../types';
+import { cleanAppFilesExceptPreserved, copyTreeSync, restoreFromBackup } from './supervisor';
+
+export { cleanAppFilesExceptPreserved, copyTreeSync };
 
 const execFileAsync = promisify(execFile);
 
@@ -41,10 +44,23 @@ export class DefaultCommandRunner implements CommandRunner {
   }
 }
 
+export interface RestartContext {
+  appDir: string;
+  backupDir: string;
+  dataDir: string;
+  fromCommit: string;
+  toCommit: string;
+  commit: string;
+  changelog: GitCommitInfo[];
+  startedAt: string;
+}
+
 export interface UpdaterHooks {
   waitForActiveAdbOps: () => Promise<void>;
   getActiveAdbOpsCount: () => number;
-  restartApplication: (ctx: { appDir: string; commit: string }) => Promise<{ ok: boolean; error?: string }>;
+  restartApplication: (
+    ctx: RestartContext,
+  ) => Promise<{ ok: boolean; error?: string; supervisedAsync?: boolean; alreadyRolledBack?: boolean }>;
   verifyBuildArtifacts?: (stagingDir: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
@@ -57,53 +73,34 @@ const PRESERVED_DIRS = new Set([
   '.playwright-cli',
 ]);
 
-function filterDirtyLines(porcelainOutput: string): string[] {
+export function filterDirtyLines(porcelainOutput: string): string[] {
   return porcelainOutput
     .split(/\r?\n/)
     .map((l) => l.trimEnd())
     .filter((line) => {
       if (!line.trim()) return false;
       const filePart = line.slice(3).trim();
+      const normalized = filePart.replace(/^"+|"+$/g, '');
       return !(
-        filePart === 'data' ||
-        filePart.startsWith('data/') ||
-        filePart === 'dist' ||
-        filePart.startsWith('dist/') ||
-        filePart.startsWith('.updater-staging') ||
-        filePart.startsWith('.updater-backup') ||
-        filePart.startsWith('.playwright-cli')
+        normalized === 'data' ||
+        normalized.startsWith('data/') ||
+        normalized === 'dist' ||
+        normalized.startsWith('dist/') ||
+        normalized === 'build' ||
+        normalized.startsWith('build/') ||
+        normalized === 'coverage' ||
+        normalized.startsWith('coverage/') ||
+        normalized === 'node_modules' ||
+        normalized.startsWith('node_modules/') ||
+        normalized.startsWith('.updater-staging') ||
+        normalized.startsWith('.updater-backup') ||
+        normalized.startsWith('.playwright-cli') ||
+        normalized === 'server.js' ||
+        normalized === '.env' ||
+        normalized.startsWith('.env.') && normalized !== '.env.example' ||
+        normalized.endsWith('.log')
       );
     });
-}
-
-export function copyTreeSync(srcDir: string, destDir: string, excludeNames: Set<string>): void {
-  fs.mkdirSync(destDir, { recursive: true });
-  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
-    if (excludeNames.has(entry.name)) continue;
-    const srcPath = path.join(srcDir, entry.name);
-    const destPath = path.join(destDir, entry.name);
-    if (entry.isDirectory()) {
-      copyTreeSync(srcPath, destPath, new Set());
-    } else if (entry.isSymbolicLink()) {
-      const link = fs.readlinkSync(srcPath);
-      try {
-        fs.unlinkSync(destPath);
-      } catch {
-        // ignore
-      }
-      fs.symlinkSync(link, destPath);
-    } else {
-      fs.copyFileSync(srcPath, destPath);
-    }
-  }
-}
-
-export function cleanAppFilesExceptPreserved(targetDir: string, preserveNames: Set<string>): void {
-  if (!fs.existsSync(targetDir)) return;
-  for (const entry of fs.readdirSync(targetDir, { withFileTypes: true })) {
-    if (preserveNames.has(entry.name)) continue;
-    fs.rmSync(path.join(targetDir, entry.name), { recursive: true, force: true });
-  }
 }
 
 export function isValidRepoUrl(url: string): boolean {
@@ -202,16 +199,12 @@ export class GitAutoUpdater extends EventEmitter {
     this.isDirty = dirtyLines.length > 0;
     this.dirtyFiles = dirtyLines;
 
-    // Auto-populate repoUrl from git remote if empty
     const cfg = { ...db.settings.updater };
-    if (!cfg.repoUrl && headRes.exitCode === 0) {
-      const remoteUrlRes = await this.runner.run('git', ['remote', 'get-url', cfg.remoteName || 'origin'], {
-        cwd: this.appDir,
-        timeoutMs: 4000,
-      });
-      if (remoteUrlRes.exitCode === 0 && remoteUrlRes.stdout.trim()) {
-        cfg.repoUrl = remoteUrlRes.stdout.trim();
-      }
+    if (!cfg.repoUrl) {
+      cfg.repoUrl = DEFAULT_UPDATER_REPO_URL;
+    }
+    if (!cfg.branch) {
+      cfg.branch = DEFAULT_UPDATER_BRANCH;
     }
 
     return {
@@ -238,6 +231,7 @@ export class GitAutoUpdater extends EventEmitter {
       lastGoodBackupPath: db.updaterState.lastGoodBackupPath,
       lastError: this.lastError,
       activeAdbOperations: this.hooks.getActiveAdbOpsCount(),
+      blockedCommits: db.updaterState.failedCommits,
     };
   }
 
@@ -260,14 +254,15 @@ export class GitAutoUpdater extends EventEmitter {
   }
 
   private async ensureRemoteConfigured(cfg: UpdaterConfig): Promise<{ remoteTarget: string; branch: string }> {
-    const branch = cfg.branch || 'main';
+    const branch = cfg.branch || DEFAULT_UPDATER_BRANCH;
     const remoteName = cfg.remoteName || 'origin';
-    if (cfg.repoUrl && cfg.repoUrl.trim()) {
+    const repoUrl = (cfg.repoUrl || DEFAULT_UPDATER_REPO_URL).trim();
+    if (repoUrl) {
       const currentRemote = await this.runner.run('git', ['remote', 'get-url', remoteName], { cwd: this.appDir });
       if (currentRemote.exitCode !== 0) {
-        await this.runner.run('git', ['remote', 'add', remoteName, cfg.repoUrl.trim()], { cwd: this.appDir });
-      } else if (currentRemote.stdout.trim() !== cfg.repoUrl.trim()) {
-        await this.runner.run('git', ['remote', 'set-url', remoteName, cfg.repoUrl.trim()], { cwd: this.appDir });
+        await this.runner.run('git', ['remote', 'add', remoteName, repoUrl], { cwd: this.appDir });
+      } else if (currentRemote.stdout.trim() !== repoUrl) {
+        await this.runner.run('git', ['remote', 'set-url', remoteName, repoUrl], { cwd: this.appDir });
       }
     }
     return { remoteTarget: remoteName, branch };
@@ -358,18 +353,27 @@ export class GitAutoUpdater extends EventEmitter {
   async checkAndMaybeUpdate(isAutomatic: boolean): Promise<UpdaterStatus> {
     const status = await this.checkForUpdates();
     if (status.hasUpdate && (!isAutomatic || status.config.autoUpdateEnabled)) {
+      if (isAutomatic && status.remoteCommit) {
+        const failed = this.store.getFailedCommit(status.remoteCommit);
+        if (failed) {
+          this.lastError = `Atualização automática bloqueada para ${status.remoteCommit.slice(0, 7)} para evitar loop após falha anterior: ${failed.reason}`;
+          this.setPhase('rolled_back', 100, this.lastError);
+          return this.getStatus();
+        }
+      }
       return this.applyUpdate();
     }
     return status;
   }
 
-  async applyUpdate(): Promise<UpdaterStatus> {
+  async applyUpdate(opts?: { force?: boolean }): Promise<UpdaterStatus> {
     if (this.updateInProgress) {
       throw new Error('Uma atualização já está em andamento.');
     }
 
     this.updateInProgress = true;
     const startMs = Date.now();
+    const startedAt = new Date(startMs).toISOString();
     const cfg = this.store.getSettings().updater;
     const stagingDir = path.join(this.appDir, '.updater-staging');
     const backupDir = path.join(this.appDir, '.updater-backup');
@@ -419,6 +423,16 @@ export class GitAutoUpdater extends EventEmitter {
         return this.getStatus();
       }
 
+      // Anti-loop check: refuse to re-install a commit that already failed startup & caused rollback unless forced
+      if (!opts?.force) {
+        const failedBefore = this.store.getFailedCommit(toCommit);
+        if (failedBefore) {
+          throw new Error(
+            `Atualização bloqueada para ${toCommit.slice(0, 7)} (anti-loop): falhou na inicialização anterior (${failedBefore.attempts}x) — ${failedBefore.reason}`,
+          );
+        }
+      }
+
       // Collect changelog before swap
       const logRes = await this.runner.run(
         'git',
@@ -433,7 +447,7 @@ export class GitAutoUpdater extends EventEmitter {
       }
       this.changelog = commits;
 
-      // 3. Prepare isolated staging workspace using git archive / checkout into stagingDir
+      // 3. Prepare isolated staging workspace using git checkout into stagingDir
       fs.rmSync(stagingDir, { recursive: true, force: true });
       fs.mkdirSync(stagingDir, { recursive: true });
 
@@ -456,7 +470,9 @@ export class GitAutoUpdater extends EventEmitter {
         { cwd: this.appDir },
       );
       const changedFiles = diffFilesRes.stdout.split(/\r?\n/).map((s) => s.trim());
-      const depsChanged = changedFiles.some((f) => f === 'package.json' || f === 'package-lock.json');
+      const depsChanged = changedFiles.some(
+        (f) => f === 'package.json' || f === 'package-lock.json' || f === 'bun.lock',
+      );
 
       const mainNodeModules = path.join(this.appDir, 'node_modules');
       const stagingNodeModules = path.join(stagingDir, 'node_modules');
@@ -466,11 +482,26 @@ export class GitAutoUpdater extends EventEmitter {
         if (fs.existsSync(mainNodeModules)) {
           fs.cpSync(mainNodeModules, stagingNodeModules, { recursive: true });
         }
-        const hasLock = fs.existsSync(path.join(stagingDir, 'package-lock.json'));
-        const npmArgs = hasLock ? ['ci', '--no-audit', '--no-fund'] : ['install', '--no-audit', '--no-fund'];
-        const npmRes = await this.runner.run('npm', npmArgs, { cwd: stagingDir, timeoutMs: 180000 });
-        if (npmRes.exitCode !== 0) {
-          throw new Error(`Falha ao atualizar dependências: ${npmRes.stderr || npmRes.stdout}`);
+        const hasNpmLock = fs.existsSync(path.join(stagingDir, 'package-lock.json'));
+        const hasBunLock = fs.existsSync(path.join(stagingDir, 'bun.lock'));
+        let pkgCmd = 'npm';
+        let pkgArgs: string[];
+        if (hasNpmLock) {
+          pkgArgs = ['ci', '--no-audit', '--no-fund'];
+        } else if (hasBunLock) {
+          const bunCheck = await this.runner.run('bun', ['--version'], { cwd: stagingDir, timeoutMs: 3000 });
+          if (bunCheck.exitCode === 0) {
+            pkgCmd = 'bun';
+            pkgArgs = ['install', '--frozen-lockfile'];
+          } else {
+            pkgArgs = ['install', '--no-audit', '--no-fund'];
+          }
+        } else {
+          pkgArgs = ['install', '--no-audit', '--no-fund'];
+        }
+        const pkgRes = await this.runner.run(pkgCmd, pkgArgs, { cwd: stagingDir, timeoutMs: 180000 });
+        if (pkgRes.exitCode !== 0) {
+          throw new Error(`Falha ao atualizar dependências: ${pkgRes.stderr || pkgRes.stdout}`);
         }
       } else if (fs.existsSync(mainNodeModules)) {
         fs.symlinkSync(mainNodeModules, stagingNodeModules, 'dir');
@@ -507,10 +538,13 @@ export class GitAutoUpdater extends EventEmitter {
         await this.hooks.waitForActiveAdbOps();
       }
 
-      // 8. Preserve last functional version in backupDir before installing
+      // 8. Preserve last functional version (including dist/ and node_modules when deps changed)
       this.setPhase('installing', 90, 'Preservando versão funcional anterior e instalando atualização...');
       fs.rmSync(backupDir, { recursive: true, force: true });
       copyTreeSync(this.appDir, backupDir, PRESERVED_DIRS);
+      if (depsChanged && fs.existsSync(mainNodeModules)) {
+        fs.cpSync(mainNodeModules, path.join(backupDir, 'node_modules'), { recursive: true });
+      }
       this.store.updateUpdaterState({ lastGoodBackupPath: backupDir });
 
       // Remove old app files (preserving data/, .git/, node_modules/, backups) and install from staging
@@ -529,32 +563,62 @@ export class GitAutoUpdater extends EventEmitter {
           throw new Error(mergeRes.stderr || 'Falha ao atualizar ponteiro Git local.');
         }
       } catch (installErr) {
-        // Automatic rollback on install failure
         await this.performRollback(backupDir, fromCommit, 'Falha durante a substituição dos arquivos.');
         throw installErr;
       }
 
-      // 9. Restart application and verify startup health; rollback if startup fails!
-      this.setPhase('restarting', 96, 'Reiniciando aplicação com a nova versão...');
-      const restartRes = await this.hooks.restartApplication({ appDir: this.appDir, commit: toCommit });
-      if (!restartRes.ok) {
-        await this.performRollback(backupDir, fromCommit, restartRes.error || 'Falha ao inicializar nova versão.');
-        this.store.addUpdaterHistory({
-          id: `upd-${Date.now()}`,
-          timestamp: new Date().toISOString(),
+      // 9. Restart application under supervision and verify startup health; rollback if startup fails!
+      this.setPhase('restarting', 96, 'Reiniciando aplicação sob supervisão com validação de /api/health...');
+      this.store.updateUpdaterState({
+        pendingVerification: {
           fromCommit,
           toCommit,
-          status: 'rolled_back',
-          message: `Rollback automático executado após falha de inicialização: ${restartRes.error || 'erro desconhecido'}`,
+          startedAt,
           changelog: commits,
-          durationMs: Date.now() - startMs,
-        });
+          backupDir,
+        },
+      });
+
+      const restartRes = await this.hooks.restartApplication({
+        appDir: this.appDir,
+        backupDir,
+        dataDir: this.store.getDataDirectory(),
+        fromCommit,
+        toCommit,
+        commit: toCommit,
+        changelog: commits,
+        startedAt,
+      });
+
+      if (restartRes.supervisedAsync) {
+        // External supervisor is taking over process restart, /api/health verification, and rollback if needed.
+        return this.getStatus();
+      }
+
+      if (!restartRes.ok) {
+        if (!restartRes.alreadyRolledBack) {
+          await this.performRollback(backupDir, fromCommit, restartRes.error || 'Falha ao inicializar nova versão.');
+          this.store.recordFailedCommit(toCommit, restartRes.error || 'Falha ao inicializar nova versão.');
+          this.store.updateUpdaterState({ pendingVerification: null });
+          this.store.addUpdaterHistory({
+            id: `upd-${Date.now()}`,
+            timestamp: new Date().toISOString(),
+            fromCommit,
+            toCommit,
+            status: 'rolled_back',
+            message: `Rollback automático executado após falha de inicialização: ${restartRes.error || 'erro desconhecido'}`,
+            changelog: commits,
+            durationMs: Date.now() - startMs,
+          });
+        }
         this.lastError = restartRes.error || 'Falha na inicialização; rollback automático aplicado.';
         this.setPhase('rolled_back', 100, this.lastError);
         return this.getStatus();
       }
 
       this.hasUpdate = false;
+      this.store.clearFailedCommit(toCommit);
+      this.store.updateUpdaterState({ pendingVerification: null });
       this.store.addUpdaterHistory({
         id: `upd-${Date.now()}`,
         timestamp: new Date().toISOString(),
@@ -571,7 +635,6 @@ export class GitAutoUpdater extends EventEmitter {
       const msg = err instanceof Error ? err.message : 'Erro desconhecido durante atualização.';
       this.lastError = msg;
 
-      // If backup was created and we failed after partial install, rollback
       const rolledBack = this.phase === 'rolled_back';
       if (!rolledBack) {
         this.store.addUpdaterHistory({
@@ -595,10 +658,8 @@ export class GitAutoUpdater extends EventEmitter {
 
   private async performRollback(backupDir: string, previousCommit: string, reason: string): Promise<void> {
     if (fs.existsSync(backupDir)) {
-      cleanAppFilesExceptPreserved(this.appDir, PRESERVED_DIRS);
-      copyTreeSync(backupDir, this.appDir, PRESERVED_DIRS);
-    }
-    if (previousCommit) {
+      await restoreFromBackup(this.appDir, backupDir, previousCommit);
+    } else if (previousCommit) {
       await this.runner.run('git', ['reset', '--hard', previousCommit], { cwd: this.appDir });
     }
     this.setPhase('rolled_back', 100, `Rollback automático concluído: ${reason}`);

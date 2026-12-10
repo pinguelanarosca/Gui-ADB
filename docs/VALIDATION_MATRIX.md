@@ -40,15 +40,19 @@ Todos os 12 cenários obrigatórios estão cobertos por testes automatizados rea
 | 10. Preservação dos dados locais | Diretório `data/` (preferências, favoritos e histórico) permanece intocado após update e rollback | Testes `3, 4, 10, 11` e `8 & 9` |
 | 11. Reinicialização automática | Aciona reinicialização automática controlada após validação do build | Teste `3, 4, 10, 11` |
 | 12. Atualização durante ops ADB | Estado `waiting_adb` aguarda `OperationQueue.waitUntilIdle()` antes de substituir/reiniciar | Teste `12` |
-| Extra: Árvore local modificada | Recusa sobrescrever alterações locais não versionadas (`git status --porcelain`) | Teste de proteção local |
-| Extra: Repositório padrão | Configura `https://github.com/pinguelanarosca/Gui-ADB.git` como origem padrão | Teste de configuração padrão em `gitUpdater.test.ts` |
+| Extra: Árvore local modificada | Recusa sobrescrever alterações locais não versionadas e ignora arquivos gerados (`data/`, `dist/`, `node_modules/`) | `gitUpdater.test.ts` (teste real Git + teste unitário `filterDirtyLines`) |
+| Extra: Repositório padrão | Configura `https://github.com/pinguelanarosca/Gui-ADB.git` (branch `main`) como origem padrão | `gitUpdater.test.ts` (teste real `LocalStore`) |
+| Extra: Supervisor externo & `/api/health` | Verifica inicialização real de processo filho via `/api/health` com commit esperado; rollback restaura código, `dist/`, `node_modules/` e `git HEAD` | `server/updater/supervisor.test.ts` (**processos OS e HTTP reais**) |
+| Extra: Proteção anti-loop | Bloqueia reaplicação automática de commit que falhou na inicialização anterior | `server/updater/supervisor.test.ts` (**processos OS reais**) |
 
 ---
 
-## 3. Empacotamento e Ciclo de Vida no Ubuntu
+## 3. Portas, Empacotamento e Ciclo de Vida no Ubuntu
 
-| Artefato | Responsabilidade | Validação |
-|----------|------------------|-----------|
-| `install.sh` + `scripts/install-ubuntu.sh` | Instala `adb`, `scrcpy`, `git`, `Node.js 20+`, `udev`, dependências npm, build, `systemd --user`, `.desktop` e valida `/api/health` | Sintaxe validada com `bash -n`; execução real depende de host Ubuntu desktop |
-| `uninstall.sh` + `scripts/uninstall-ubuntu.sh` | Para serviços/processos e remove atalho, ícone, binários, temporários e `~/.local/share/adb-control-center` (`--keep-data`, `--all`) | Sintaxe validada com `bash -n`; execução real depende de host Ubuntu desktop |
+| Artefato / Fluxo | Responsabilidade | Evidência de Validação |
+|------------------|------------------|------------------------|
+| `server/network/portManager.ts` | Porta padrão `3040` e fallback automático em conflitos | `server/network/portManager.test.ts` (bind TCP real em `127.0.0.1`) |
+| `install.sh` + `scripts/install-ubuntu.sh` | Node `^20.19.0 \|\| >=22.12.0`, `package-lock.json`/`npm ci`, árvore Git limpa, `udev` (`0660` por vendor ID sem sobrescrita), conflito de porta, build e falha explícita quando `/api/health` não responde | `scripts/installer.test.ts` (**execução real em sandbox** com `HOME`/udev isolados e `adb`/`scrcpy` simulados) + `bash -n`; instalação `apt`/`systemd --user`/NodeSource não executada por ausência de `systemd` e hardware no container |
+| `uninstall.sh` + `scripts/uninstall-ubuntu.sh` | Remoção integral (`--keep-data` e limpeza total), remoção exclusiva de `51-adb-control-center-android.rules`, preservação de regras/dependências compartilhadas e verificação de resíduos | `scripts/installer.test.ts` (**execução real em sandbox**) + `bash -n` |
+
 

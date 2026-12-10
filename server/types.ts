@@ -336,6 +336,13 @@ export interface UpdaterHistoryEntry {
   durationMs: number;
 }
 
+export interface FailedCommitRecord {
+  commit: string;
+  failedAt: string;
+  reason: string;
+  attempts: number;
+}
+
 export interface UpdaterStatus {
   installedVersion: string;
   currentCommit: string;
@@ -355,6 +362,7 @@ export interface UpdaterStatus {
   lastGoodBackupPath: string | null;
   lastError: string | null;
   activeAdbOperations: number;
+  blockedCommits?: FailedCommitRecord[];
 }
 
 export interface AppSettings {

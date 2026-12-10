@@ -1,4 +1,4 @@
-import { spawn } from 'child_process';
+import { execFileSync, spawn } from 'child_process';
 import express, { NextFunction, Request, Response } from 'express';
 import fs from 'fs';
 import multer from 'multer';
@@ -13,18 +13,46 @@ import {
   isValidPackageName,
   parseSafeAdbCommand,
 } from './server/adb/safety';
+import { DEFAULT_LOCAL_PORT } from './server/network/portManager';
 import { OperationQueue } from './server/queue/operationQueue';
 import { ScrcpyManager } from './server/scrcpy/manager';
 import { LocalStore } from './server/storage';
 import { GitAutoUpdater } from './server/updater/gitUpdater';
+import { SupervisorHandoff } from './server/updater/supervisor';
 import { OperationType } from './server/types';
 
-const PORT = Number(process.env.PORT || 3000);
 const IS_AI_STUDIO_CONTAINER = process.env.DISABLE_HMR === 'true';
 const BIND_HOST = process.env.ADB_CC_HOST || (IS_AI_STUDIO_CONTAINER ? '0.0.0.0' : '127.0.0.1');
 
 const appDir = process.cwd();
 const store = new LocalStore();
+const PORT = IS_AI_STUDIO_CONTAINER
+  ? Number(process.env.PORT || 3000)
+  : Number(process.env.PORT || store.getRuntimePort(DEFAULT_LOCAL_PORT));
+
+function readBootCommit(dir: string): string {
+  if (process.env.ADB_CC_EXPECTED_COMMIT) {
+    return process.env.ADB_CC_EXPECTED_COMMIT;
+  }
+  try {
+    return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, timeout: 4000, encoding: 'utf-8' }).trim();
+  } catch {
+    return 'sem-repositorio-git';
+  }
+}
+
+function readBootVersion(dir: string): string {
+  try {
+    const raw = fs.readFileSync(path.join(dir, 'package.json'), 'utf-8');
+    return (JSON.parse(raw) as { version?: string }).version || '1.0.0';
+  } catch {
+    return '1.0.0';
+  }
+}
+
+const BOOT_COMMIT = readBootCommit(appDir);
+const BOOT_VERSION = readBootVersion(appDir);
+
 const adb = new AdbRunner();
 const scrcpy = new ScrcpyManager();
 const opQueue = new OperationQueue(adb, store);
@@ -39,36 +67,76 @@ const upload = multer({
 const updater = new GitAutoUpdater(appDir, store, undefined, {
   waitForActiveAdbOps: () => opQueue.waitUntilIdle(),
   getActiveAdbOpsCount: () => opQueue.getActiveCount(),
-  restartApplication: async ({ appDir: dir }) => {
+  restartApplication: async ({ appDir: dir, backupDir, dataDir, fromCommit, toCommit, changelog, startedAt }) => {
     try {
-      // Verify server entry point compiles/parses cleanly before triggering self-restart
       const serverEntry = path.join(dir, 'server.ts');
       if (!fs.existsSync(serverEntry)) {
         return { ok: false, error: 'Arquivo server.ts ausente após atualização.' };
       }
-      // In systemd user service mode (`ADB_CC_MANAGED_BY_SYSTEMD=1`), exit cleanly with code 0 so systemd restarts cleanly
-      if (process.env.ADB_CC_MANAGED_BY_SYSTEMD === '1') {
+
+      const supervisorEnabled =
+        process.env.ADB_CC_MANAGED_BY_SYSTEMD === '1' || process.env.ADB_CC_ALLOW_SELF_RESTART === '1';
+
+      if (supervisorEnabled) {
+        const handoffPath = path.join(dataDir, 'updater-handoff.json');
+        const supervisorEntry = fs.existsSync(path.join(dir, 'server/updater/supervisor.ts'))
+          ? path.join(dir, 'server/updater/supervisor.ts')
+          : path.join(appDir, 'server/updater/supervisor.ts');
+
+        const handoff: SupervisorHandoff = {
+          appDir: dir,
+          backupDir,
+          dataDir,
+          fromCommit,
+          toCommit,
+          healthUrl: `http://127.0.0.1:${PORT}/api/health`,
+          oldPid: process.pid,
+          mode: process.env.ADB_CC_MANAGED_BY_SYSTEMD === '1' ? 'systemd' : 'process',
+          systemdService: process.env.ADB_CC_SYSTEMD_SERVICE || 'adb-control-center.service',
+          startCommand: {
+            cmd: process.execPath,
+            args: ['--import', 'tsx', serverEntry],
+            env: {
+              NODE_ENV: 'production',
+              PORT: String(PORT),
+              ADB_CC_HOST: BIND_HOST,
+              ADB_CC_LOCAL_ONLY: process.env.ADB_CC_LOCAL_ONLY || '1',
+              ADB_CC_DATA_DIR: dataDir,
+              ADB_CC_ALLOW_SELF_RESTART: '1',
+            },
+          },
+          startupTimeoutMs: 25000,
+          pollIntervalMs: 300,
+          changelog,
+          startedAt,
+          logFile: path.join(dataDir, 'updater-supervisor.log'),
+        };
+
+        fs.writeFileSync(handoffPath, JSON.stringify(handoff, null, 2), 'utf-8');
+
+        const supLogFd = fs.openSync(path.join(dataDir, 'updater-supervisor.log'), 'a');
+        const supChild = spawn(process.execPath, ['--import', 'tsx', supervisorEntry, '--config', handoffPath], {
+          cwd: dir,
+          detached: true,
+          stdio: ['ignore', supLogFd, supLogFd],
+          env: { ...process.env, NODE_ENV: 'production' },
+        });
+        supChild.unref();
+        try {
+          fs.closeSync(supLogFd);
+        } catch {
+          // ignore
+        }
+
+        // Allow current HTTP response to flush before terminating so supervisor can restart & validate /api/health
         setTimeout(() => {
           scrcpy.stopAll();
           process.exit(0);
-        }, 600);
-        return { ok: true };
+        }, 450);
+
+        return { ok: true, supervisedAsync: true };
       }
 
-      // Detached self-restart for standalone Ubuntu background mode (no terminal window)
-      if (process.env.ADB_CC_ALLOW_SELF_RESTART === '1') {
-        setTimeout(() => {
-          scrcpy.stopAll();
-          const child = spawn(process.execPath, ['--import', 'tsx', serverEntry], {
-            cwd: dir,
-            detached: true,
-            stdio: 'ignore',
-            env: { ...process.env, NODE_ENV: 'production' },
-          });
-          child.unref();
-          process.exit(0);
-        }, 700);
-      }
       return { ok: true };
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : 'Erro ao reiniciar aplicação.' };
@@ -97,9 +165,18 @@ app.use('/api', (req: Request, res: Response, next: NextFunction) => {
   next();
 });
 
-// Health endpoint (used for update verification & Ubuntu startup check)
+// Health endpoint (used for update verification, rollback check & Ubuntu startup validation)
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, service: 'adb-control-center', timestamp: new Date().toISOString() });
+  res.json({
+    ok: true,
+    service: 'adb-control-center',
+    commit: BOOT_COMMIT,
+    shortCommit: BOOT_COMMIT === 'sem-repositorio-git' ? null : BOOT_COMMIT.slice(0, 7),
+    version: BOOT_VERSION,
+    port: PORT,
+    pid: process.pid,
+    timestamp: new Date().toISOString(),
+  });
 });
 
 // Server-Sent Events for real-time Queue, Devices & Updater progress
