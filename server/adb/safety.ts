@@ -114,12 +114,112 @@ export function quotePosixShellArg(arg: string): string {
   return `'${String(arg).replace(/'/g, `'\\''`)}'`;
 }
 
+export interface PathValidationResult {
+  ok: boolean;
+  path: string;
+  canonicalPath?: string;
+  reason?: string;
+}
+
+const PROTECTED_SYSTEM_PREFIXES = [
+  '/system',
+  '/vendor',
+  '/product',
+  '/system_ext',
+  '/apex',
+  '/oem',
+  '/odm',
+  '/data',
+  '/dev',
+  '/proc',
+  '/sys',
+  '/etc',
+  '/bin',
+  '/sbin',
+  '/lib',
+  '/lib64',
+  '/usr',
+  '/var',
+  '/cache',
+  '/metadata',
+  '/config',
+  '/acct',
+  '/d',
+  '/linkerconfig',
+  '/debug_ramdisk',
+  '/postinstall',
+  '/bootstrap-apex',
+  '/mnt/expand',
+  '/mnt/asec',
+  '/mnt/obb',
+  '/mnt/runtime',
+  '/mnt/vendor',
+  '/mnt/product',
+];
+
+export function normalizeAndroidPath(rawPath: string): PathValidationResult {
+  if (typeof rawPath !== 'string' || !rawPath || rawPath.length > 4096) {
+    return { ok: false, path: '', reason: 'Caminho Android vazio ou excede o tamanho máximo.' };
+  }
+  if (/[\x00-\x1f\x7f]/.test(rawPath)) {
+    return { ok: false, path: '', reason: 'Caminho contém caracteres de controle inválidos.' };
+  }
+  if (rawPath.includes('\\')) {
+    return { ok: false, path: '', reason: 'Barras invertidas não são permitidas em caminhos Android.' };
+  }
+  if (!rawPath.startsWith('/')) {
+    return { ok: false, path: '', reason: 'Caminho Android deve ser absoluto (iniciar com /).' };
+  }
+
+  const rawSegments = rawPath.split('/');
+  if (rawSegments.some((seg) => seg === '..')) {
+    return { ok: false, path: '', reason: 'Segmentos relativos de travessia (..) não são permitidos.' };
+  }
+
+  const cleanSegments: string[] = [];
+  for (const seg of rawSegments) {
+    if (!seg || seg === '.') continue;
+    cleanSegments.push(seg);
+  }
+
+  const normalized = cleanSegments.length === 0 ? '/' : `/${cleanSegments.join('/')}`;
+  return { ok: true, path: normalized };
+}
+
+export function canonicalizeAndroidStorageAlias(normalizedPath: string): string {
+  if (normalizedPath === '/sdcard' || normalizedPath === '/mnt/sdcard' || normalizedPath === '/storage/self/primary') {
+    return '/storage/emulated/0';
+  }
+  if (normalizedPath.startsWith('/sdcard/')) {
+    return `/storage/emulated/0/${normalizedPath.slice('/sdcard/'.length)}`;
+  }
+  if (normalizedPath.startsWith('/mnt/sdcard/')) {
+    return `/storage/emulated/0/${normalizedPath.slice('/mnt/sdcard/'.length)}`;
+  }
+  if (normalizedPath.startsWith('/storage/self/primary/')) {
+    return `/storage/emulated/0/${normalizedPath.slice('/storage/self/primary/'.length)}`;
+  }
+  const mntUserPrimary = normalizedPath.match(/^\/mnt\/user\/(\d+)\/primary(?:\/(.*))?$/);
+  if (mntUserPrimary) {
+    const uid = mntUserPrimary[1];
+    const rest = mntUserPrimary[2];
+    return rest ? `/storage/emulated/${uid}/${rest}` : `/storage/emulated/${uid}`;
+  }
+  return normalizedPath;
+}
+
+export function validateSafeAndroidPath(rawPath: string): PathValidationResult {
+  const norm = normalizeAndroidPath(rawPath);
+  if (!norm.ok) return norm;
+  return {
+    ok: true,
+    path: norm.path,
+    canonicalPath: canonicalizeAndroidStorageAlias(norm.path),
+  };
+}
+
 export function isSafeAndroidPath(androidPath: string): boolean {
-  if (!androidPath || !androidPath.startsWith('/')) return false;
-  if (/[\x00-\x1f\x7f]/.test(androidPath)) return false;
-  const segments = androidPath.split('/');
-  if (segments.some((seg) => seg === '..')) return false;
-  return true;
+  return validateSafeAndroidPath(androidPath).ok;
 }
 
 export function isSafeUserName(name: string): boolean {
@@ -128,25 +228,117 @@ export function isSafeUserName(name: string): boolean {
   return /^[a-zA-Z0-9À-ÿ _.-]+$/.test(trimmed);
 }
 
-export function isSafeCleanPath(androidPath: string): boolean {
-  if (!isSafeAndroidPath(androidPath)) return false;
-  // Never allow deleting system roots or user entire /sdcard directly
-  const forbiddenExact = new Set([
+export function validateDestructiveAndroidPath(rawPath: string): PathValidationResult {
+  const checked = validateSafeAndroidPath(rawPath);
+  if (!checked.ok) return checked;
+
+  const normalized = checked.path;
+  const canonical = checked.canonicalPath || canonicalizeAndroidStorageAlias(normalized);
+
+  for (const sysPrefix of PROTECTED_SYSTEM_PREFIXES) {
+    if (
+      normalized === sysPrefix ||
+      normalized.startsWith(`${sysPrefix}/`) ||
+      canonical === sysPrefix ||
+      canonical.startsWith(`${sysPrefix}/`)
+    ) {
+      return {
+        ok: false,
+        path: normalized,
+        canonicalPath: canonical,
+        reason: `Diretório essencial de sistema protegido contra alteração destrutiva (${sysPrefix}).`,
+      };
+    }
+  }
+
+  const protectedExactRoots = new Set([
     '/',
-    '/sdcard',
-    '/sdcard/',
+    '/mnt',
     '/storage',
+    '/storage/self',
     '/storage/emulated',
-    '/storage/emulated/0',
-    '/storage/emulated/0/',
-    '/data',
-    '/system',
+    '/mnt/user',
+    '/mnt/media_rw',
   ]);
-  if (forbiddenExact.has(androidPath.replace(/\/+$/, '') || '/')) return false;
-  return (
-    androidPath.startsWith('/sdcard/') ||
-    androidPath.startsWith('/storage/emulated/0/')
-  );
+  if (protectedExactRoots.has(normalized) || protectedExactRoots.has(canonical)) {
+    return {
+      ok: false,
+      path: normalized,
+      canonicalPath: canonical,
+      reason: 'Raiz de sistema ou de armazenamento protegida contra exclusão.',
+    };
+  }
+
+  // Block whole user storage root (/storage/emulated/<uid>) and essential Android sub-roots
+  const emulatedMatch = canonical.match(/^\/storage\/emulated\/(\d+)(?:\/(.*))?$/);
+  if (emulatedMatch) {
+    const rest = emulatedMatch[2] || '';
+    if (!rest) {
+      return {
+        ok: false,
+        path: normalized,
+        canonicalPath: canonical,
+        reason: 'Raiz completa do armazenamento compartilhado protegida contra exclusão.',
+      };
+    }
+    const lowerRest = rest.toLowerCase();
+    if (
+      lowerRest === 'android' ||
+      lowerRest === 'android/data' ||
+      lowerRest === 'android/obb' ||
+      lowerRest === 'android/media'
+    ) {
+      return {
+        ok: false,
+        path: normalized,
+        canonicalPath: canonical,
+        reason: `Diretório essencial do Android protegido contra exclusão (${rest}).`,
+      };
+    }
+    return { ok: true, path: normalized, canonicalPath: canonical };
+  }
+
+  // Allow subpaths inside external / removable storage volumes (/storage/<volId>/<subpath> or /mnt/media_rw/<volId>/<subpath>)
+  // while blocking deletion of the volume root itself (/storage/<volId> or /mnt/media_rw/<volId>).
+  const storageVolMatch = canonical.match(/^\/storage\/([^/]+)(?:\/(.*))?$/);
+  if (storageVolMatch) {
+    const volId = storageVolMatch[1];
+    const rest = storageVolMatch[2] || '';
+    if (volId === 'self' || volId === 'emulated' || !rest) {
+      return {
+        ok: false,
+        path: normalized,
+        canonicalPath: canonical,
+        reason: 'Raiz de volume de armazenamento protegida contra exclusão.',
+      };
+    }
+    return { ok: true, path: normalized, canonicalPath: canonical };
+  }
+
+  const mediaRwMatch = canonical.match(/^\/mnt\/media_rw\/([^/]+)(?:\/(.*))?$/);
+  if (mediaRwMatch) {
+    const rest = mediaRwMatch[2] || '';
+    if (!rest) {
+      return {
+        ok: false,
+        path: normalized,
+        canonicalPath: canonical,
+        reason: 'Raiz de volume externo protegida contra exclusão.',
+      };
+    }
+    return { ok: true, path: normalized, canonicalPath: canonical };
+  }
+
+  return {
+    ok: false,
+    path: normalized,
+    canonicalPath: canonical,
+    reason: 'Caminho fora do escopo seguro de armazenamento do usuário.',
+  };
+}
+
+export function isSafeCleanPath(androidPath: string): boolean {
+  return validateDestructiveAndroidPath(androidPath).ok;
 }
 
 /**

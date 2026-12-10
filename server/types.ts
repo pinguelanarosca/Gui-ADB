@@ -307,8 +307,10 @@ export type OperationType =
 export type OperationStatus = 'pending' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled';
 
 export interface OperationItemResult {
+  itemId?: string;
   target: string;
   success: boolean;
+  resultStatus?: 'success' | 'confirmed_failure' | 'unexecuted' | 'unknown_result';
   message: string;
   stdout?: string;
   stderr?: string;
@@ -341,6 +343,7 @@ export interface OperationJob {
   averageItemMs?: number;
   estimatedRemainingMs?: number;
   queuedItems?: Array<{
+    itemId?: string;
     target: string;
     params?: Record<string, unknown>;
   }>;

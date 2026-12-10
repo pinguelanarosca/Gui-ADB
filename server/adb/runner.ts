@@ -50,6 +50,8 @@ import {
   isValidPackageName,
   isValidPermissionName,
   quotePosixShellArg,
+  validateDestructiveAndroidPath,
+  validateSafeAndroidPath,
 } from './safety';
 
 const execFileAsync = promisify(execFile);
@@ -58,6 +60,8 @@ export interface ExecResult {
   exitCode: number;
   stdout: string;
   stderr: string;
+  timedOut?: boolean;
+  signal?: string | null;
 }
 
 export class AdbRunner {
@@ -75,11 +79,21 @@ export class AdbRunner {
       });
       return { exitCode: 0, stdout: stdout ?? '', stderr: stderr ?? '' };
     } catch (err: unknown) {
-      const e = err as { code?: number | string; stdout?: string; stderr?: string; message?: string };
+      const e = err as {
+        code?: number | string;
+        killed?: boolean;
+        signal?: string | null;
+        stdout?: string;
+        stderr?: string;
+        message?: string;
+      };
+      const timedOut = Boolean(e.killed || e.code === 'ETIMEDOUT' || e.signal === 'SIGTERM' || e.signal === 'SIGKILL');
       return {
         exitCode: typeof e.code === 'number' ? e.code : 1,
         stdout: e.stdout ?? '',
         stderr: e.stderr || e.message || 'Erro ao executar comando',
+        timedOut,
+        signal: e.signal ?? null,
       };
     }
   }
@@ -683,42 +697,52 @@ export class AdbRunner {
   }
 
   async listFiles(serial: string, androidDir: string): Promise<AndroidFileEntry[]> {
-    if (!isSafeAndroidPath(androidDir)) {
-      throw new Error('Caminho inválido no dispositivo Android.');
+    const check = validateSafeAndroidPath(androidDir);
+    if (!check.ok) {
+      throw new Error(check.reason || 'Caminho inválido no dispositivo Android.');
     }
-    const res = await this.runShell(serial, ['ls', '-la', quotePosixShellArg(androidDir)], 12000);
+    const res = await this.runShell(serial, ['ls', '-la', quotePosixShellArg(check.path)], 12000);
     if (res.exitCode !== 0 && !res.stdout) {
       throw new Error(res.stderr || 'Não foi possível listar o diretório.');
     }
-    return parseLsOutput(res.stdout, androidDir);
+    return parseLsOutput(res.stdout, check.path);
   }
 
   async mkdirAndroid(serial: string, androidDir: string): Promise<ExecResult> {
-    if (!isSafeAndroidPath(androidDir)) {
-      return { exitCode: 1, stdout: '', stderr: 'Caminho inválido.' };
+    const check = validateSafeAndroidPath(androidDir);
+    if (!check.ok) {
+      return { exitCode: 1, stdout: '', stderr: check.reason || 'Caminho inválido.' };
     }
-    return this.runShell(serial, ['mkdir', '-p', quotePosixShellArg(androidDir)], 8000);
+    return this.runShell(serial, ['mkdir', '-p', quotePosixShellArg(check.path)], 8000);
   }
 
   async renameAndroid(serial: string, oldPath: string, newPath: string): Promise<ExecResult> {
-    if (!isSafeAndroidPath(oldPath) || !isSafeAndroidPath(newPath)) {
-      return { exitCode: 1, stdout: '', stderr: 'Caminho inválido.' };
+    const oldCheck = validateDestructiveAndroidPath(oldPath);
+    if (!oldCheck.ok) {
+      return { exitCode: 1, stdout: '', stderr: oldCheck.reason || 'Caminho de origem protegido ou inválido.' };
     }
-    return this.runShell(serial, ['mv', quotePosixShellArg(oldPath), quotePosixShellArg(newPath)], 10000);
+    const newCheck = validateSafeAndroidPath(newPath);
+    if (!newCheck.ok) {
+      return { exitCode: 1, stdout: '', stderr: newCheck.reason || 'Caminho de destino inválido.' };
+    }
+    return this.runShell(serial, ['mv', quotePosixShellArg(oldCheck.path), quotePosixShellArg(newCheck.path)], 10000);
   }
 
   async copyAndroid(serial: string, srcPath: string, destPath: string): Promise<ExecResult> {
-    if (!isSafeAndroidPath(srcPath) || !isSafeAndroidPath(destPath)) {
-      return { exitCode: 1, stdout: '', stderr: 'Caminho inválido.' };
+    const srcCheck = validateSafeAndroidPath(srcPath);
+    const destCheck = validateSafeAndroidPath(destPath);
+    if (!srcCheck.ok || !destCheck.ok) {
+      return { exitCode: 1, stdout: '', stderr: srcCheck.reason || destCheck.reason || 'Caminho inválido.' };
     }
-    return this.runShell(serial, ['cp', '-r', quotePosixShellArg(srcPath), quotePosixShellArg(destPath)], 25000);
+    return this.runShell(serial, ['cp', '-r', quotePosixShellArg(srcCheck.path), quotePosixShellArg(destCheck.path)], 25000);
   }
 
   async getFileChecksum(serial: string, remotePath: string): Promise<{ md5: string | null; sha256: string | null }> {
-    if (!isSafeAndroidPath(remotePath)) {
-      throw new Error('Caminho inválido.');
+    const check = validateSafeAndroidPath(remotePath);
+    if (!check.ok) {
+      throw new Error(check.reason || 'Caminho inválido.');
     }
-    const quoted = quotePosixShellArg(remotePath);
+    const quoted = quotePosixShellArg(check.path);
     const [md5Res, shaRes] = await Promise.all([
       this.runShell(serial, ['md5sum', quoted], 15000),
       this.runShell(serial, ['sha256sum', quoted], 15000),
@@ -736,13 +760,14 @@ export class AdbRunner {
     remotePath: string,
     maxBytes = 65536,
   ): Promise<{ content: string; truncated: boolean }> {
-    if (!isSafeAndroidPath(remotePath)) {
-      throw new Error('Caminho inválido.');
+    const check = validateSafeAndroidPath(remotePath);
+    if (!check.ok) {
+      throw new Error(check.reason || 'Caminho inválido.');
     }
     const bytes = Math.min(Math.max(1024, Math.floor(maxBytes)), 262144);
     const res = await this.runShell(
       serial,
-      ['head', '-c', String(bytes + 1), quotePosixShellArg(remotePath)],
+      ['head', '-c', String(bytes + 1), quotePosixShellArg(check.path)],
       10000,
     );
     if (res.exitCode !== 0 && !res.stdout) {
@@ -755,30 +780,97 @@ export class AdbRunner {
   }
 
   async deleteAndroidPath(serial: string, targetPath: string): Promise<ExecResult> {
-    const normalized = targetPath.replace(/\/+$/, '') || '/';
-    if (!isSafeAndroidPath(targetPath) || normalized === '/' || normalized === '/sdcard' || normalized === '/storage/emulated/0') {
-      return { exitCode: 1, stdout: '', stderr: 'Caminho protegido contra exclusão.' };
+    const check = validateDestructiveAndroidPath(targetPath);
+    if (!check.ok) {
+      return { exitCode: 1, stdout: '', stderr: check.reason || 'Caminho protegido contra exclusão.' };
     }
-    return this.runShell(serial, ['rm', '-rf', quotePosixShellArg(targetPath)], 15000);
+    const safeNormalized = check.path;
+    const quoted = quotePosixShellArg(safeNormalized);
+
+    // Resolve symlinks & effective target on device before destructive rm -rf
+    const probeScript = [
+      `T=${quoted}`,
+      'if [ -L "$T" ]; then echo "IS_SYMLINK=1"; fi',
+      'P=$(dirname -- "$T")',
+      'R_P=$(readlink -f -- "$P" 2>/dev/null || realpath -- "$P" 2>/dev/null || true)',
+      'R_T=$(readlink -f -- "$T" 2>/dev/null || realpath -- "$T" 2>/dev/null || true)',
+      'R_L=$(readlink -- "$T" 2>/dev/null || true)',
+      'echo "REAL_PARENT=$R_P"',
+      'echo "REAL_TARGET=$R_T"',
+      'echo "LINK_RAW=$R_L"',
+    ].join('; ');
+
+    const probe = await this.runShell(serial, ['sh', '-c', quotePosixShellArg(probeScript)], 8000);
+    if (probe.stdout.includes('REAL_PARENT=') || probe.stdout.includes('REAL_TARGET=')) {
+      const kv: Record<string, string> = {};
+      for (const line of probe.stdout.split(/\r?\n/)) {
+        const idx = line.indexOf('=');
+        if (idx > 0) {
+          kv[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+        }
+      }
+
+      if (kv.REAL_PARENT) {
+        const effectiveFromParent = path.posix.join(kv.REAL_PARENT, path.posix.basename(safeNormalized));
+        const parentCheck = validateDestructiveAndroidPath(effectiveFromParent);
+        if (!parentCheck.ok) {
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: `Exclusão bloqueada: o caminho pai resolve para destino protegido (${effectiveFromParent}).`,
+          };
+        }
+      }
+
+      if (kv.REAL_TARGET) {
+        const targetCheck = validateDestructiveAndroidPath(kv.REAL_TARGET);
+        if (!targetCheck.ok) {
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: `Exclusão bloqueada: o destino efetivo resolve para caminho protegido (${kv.REAL_TARGET}).`,
+          };
+        }
+      }
+
+      if (kv.IS_SYMLINK === '1' && kv.LINK_RAW) {
+        const resolvedRawLink = kv.LINK_RAW.startsWith('/')
+          ? kv.LINK_RAW
+          : path.posix.resolve(path.posix.dirname(safeNormalized), kv.LINK_RAW);
+        const linkCheck = validateDestructiveAndroidPath(resolvedRawLink);
+        if (!linkCheck.ok) {
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: `Exclusão bloqueada: link simbólico aponta para caminho protegido (${kv.LINK_RAW}).`,
+          };
+        }
+      }
+    }
+
+    return this.runShell(serial, ['rm', '-rf', quoted], 15000);
   }
 
   async pullFile(serial: string, androidPath: string, localDestPath: string): Promise<ExecResult> {
-    if (!isSafeAndroidPath(androidPath)) {
-      return { exitCode: 1, stdout: '', stderr: 'Caminho remoto inválido.' };
+    const check = validateSafeAndroidPath(androidPath);
+    if (!check.ok) {
+      return { exitCode: 1, stdout: '', stderr: check.reason || 'Caminho remoto inválido.' };
     }
     fs.mkdirSync(path.dirname(localDestPath), { recursive: true });
-    return this.runDeviceAdb(serial, ['pull', androidPath, localDestPath], 120000);
+    return this.runDeviceAdb(serial, ['pull', check.path, localDestPath], 120000);
   }
 
   async pushFile(serial: string, localSrcPath: string, androidDestPath: string): Promise<ExecResult> {
-    if (!isSafeAndroidPath(androidDestPath)) {
-      return { exitCode: 1, stdout: '', stderr: 'Caminho de destino inválido no Android.' };
+    const check = validateSafeAndroidPath(androidDestPath);
+    if (!check.ok) {
+      return { exitCode: 1, stdout: '', stderr: check.reason || 'Caminho de destino inválido no Android.' };
     }
-    return this.runDeviceAdb(serial, ['push', localSrcPath, androidDestPath], 120000);
+    return this.runDeviceAdb(serial, ['push', localSrcPath, check.path], 120000);
   }
 
   async analyzeStorage(serial: string, basePath = '/sdcard', minLargeMb = 25): Promise<StorageAnalysisResult> {
-    const scanRoot = isSafeAndroidPath(basePath) ? basePath : '/sdcard';
+    const check = validateSafeAndroidPath(basePath);
+    const scanRoot = check.ok ? check.path : '/sdcard';
     const quotedRoot = quotePosixShellArg(scanRoot);
     const minBytes = Math.max(1, minLargeMb) * 1024 * 1024;
     const limitations: string[] = [];
