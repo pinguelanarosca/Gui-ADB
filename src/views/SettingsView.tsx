@@ -401,7 +401,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ updaterStatus, onRef
           Instalador & Desinstalador Automático (Ubuntu)
         </div>
         <p className="text-xs text-slate-400 leading-relaxed">
-          O instalador instala automaticamente todas as dependências (<span className="font-mono">adb</span>, <span className="font-mono">scrcpy</span>, <span className="font-mono">git</span>, <span className="font-mono">Node.js 20+</span>), regras USB <span className="font-mono">udev</span>, atalho <span className="font-mono">.desktop</span> no menu, serviço em segundo plano via <span className="font-mono">systemd --user</span> (sem terminal aberto) e configura atualizações via <span className="font-mono">pinguelanarosca/Gui-ADB</span>:
+          O instalador instala automaticamente todas as dependências (<span className="font-mono">adb</span>, <span className="font-mono">scrcpy</span>, <span className="font-mono">git</span>, <span className="font-mono">Node.js 20+</span>), regras USB <span className="font-mono">udev</span>, atalho <span className="font-mono">.desktop</span> no menu, serviço em segundo plano via <span className="font-mono">systemd --user</span> na porta <span className="font-mono">127.0.0.1:3040</span> (sem terminal aberto) e configura atualizações via <span className="font-mono">pinguelanarosca/Gui-ADB</span>:
         </p>
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div>

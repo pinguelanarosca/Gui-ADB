@@ -12,7 +12,7 @@ BIN_DIR="${HOME}/.local/bin"
 DESKTOP_DIR="${HOME}/.local/share/applications"
 ICON_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
 SYSTEMD_USER_DIR="${HOME}/.config/systemd/user"
-PORT="${ADB_CC_PORT:-3000}"
+PORT="${ADB_CC_PORT:-3040}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CANDIDATE_SOURCE_DIR="$(cd "${SCRIPT_DIR}/.." 2>/dev/null && pwd || pwd)"

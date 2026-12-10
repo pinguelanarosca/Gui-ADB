@@ -13,7 +13,7 @@ O **ADB Control Center** é uma plataforma local de administração avançada pa
 
 ## 2. Segurança e Isolamento de Rede
 
-1. **Vínculo Estrito em Loopback**: No modo desktop Ubuntu (`npm start` e serviço `systemd --user`), o backend vincula-se exclusivamente a `127.0.0.1:3000` (`ADB_CC_HOST=127.0.0.1`) e aplica verificação de endereço de origem (`ADB_CC_LOCAL_ONLY=1`), bloqueando qualquer acesso remoto da rede local ou externa.
+1. **Vínculo Estrito em Loopback**: Na instalação desktop Ubuntu (serviço `systemd --user` e lançador local), o backend vincula-se exclusivamente a `127.0.0.1:3040` (`ADB_CC_HOST=127.0.0.1`, `PORT=3040`) e aplica verificação de endereço de origem (`ADB_CC_LOCAL_ONLY=1`), bloqueando qualquer acesso remoto da rede local ou externa.
 2. **Prevenção de Injeção de Comandos**: Todas as chamadas a `adb`, `scrcpy` e `git` utilizam `child_process.execFile` ou `spawn` com `shell: false` e arrays de argumentos validados. O Terminal ADB integrado rejeita metacaracteres de shell (`;`, `|`, `&`, `$`, `` ` ``, `>`, `<`).
 3. **Confinamento de Caminhos**: Transferências (`adb push/pull`), exportações de APKs, gravações do `scrcpy` e exclusões de limpeza passam por normalização `path.resolve` com validação de prefixo e lista de diretórios proibidos.
 4. **Proteção de Componentes Críticos**: `server/adb/safety.ts` mantém o catálogo de pacotes essenciais do sistema (`android`, `com.android.systemui`, `com.android.settings`, `com.google.android.gms`, launchers OEM, etc.), bloqueando desinstalação ou limpeza de dados acidental.
@@ -49,7 +49,7 @@ Pipeline autônomo completo: **detectar → baixar em staging → atualizar depe
   - Instala pacotes de sistema ausentes via `apt-get` (`android-tools-adb`, `scrcpy`, `git`, `curl`, `rsync`, `ca-certificates`) e `Node.js 20 LTS` quando ausente ou inferior à versão 20.
   - Configura regras `udev` (`/etc/udev/rules.d/51-android.rules`) e adiciona o usuário ao grupo `plugdev` para acesso USB sem `root`.
   - Copia ou clona o código para `~/.local/share/adb-control-center/app`, configura o remoto `origin` como `https://github.com/pinguelanarosca/Gui-ADB.git`, executa `npm ci`/`npm install` e `npm run build`.
-  - Instala o ícone SVG, o atalho `.desktop` no menu de aplicativos, os comandos `~/.local/bin/adb-control-center` e `~/.local/bin/adb-control-center-uninstall`, e o serviço `systemd --user` vinculado a `127.0.0.1:3000`.
+  - Instala o ícone SVG, o atalho `.desktop` no menu de aplicativos, os comandos `~/.local/bin/adb-control-center` e `~/.local/bin/adb-control-center-uninstall`, e o serviço `systemd --user` vinculado a `127.0.0.1:3040`.
   - Inicia `adb start-server` e o serviço da aplicação, validando `/api/health` ao final.
 - **Desinstalador (`uninstall.sh` / `scripts/uninstall-ubuntu.sh`)**:
   - Interrompe e desabilita o serviço `systemd --user` e processos do servidor em execução.
