@@ -78,6 +78,8 @@ export const DEFAULT_FAVORITES: TerminalFavorite[] = [
   },
 ];
 
+export const DEFAULT_UPDATER_REPO_URL = 'https://github.com/pinguelanarosca/Gui-ADB.git';
+
 export function createDefaultDb(): PersistedDatabase {
   return {
     settings: {
@@ -89,7 +91,7 @@ export function createDefaultDb(): PersistedDatabase {
         autoUpdateEnabled: true,
         checkIntervalMinutes: 30,
         remoteName: 'origin',
-        repoUrl: '',
+        repoUrl: DEFAULT_UPDATER_REPO_URL,
         branch: 'main',
       },
     },
@@ -123,14 +125,18 @@ export class LocalStore {
     try {
       const raw = fs.readFileSync(this.dbPath, 'utf-8');
       const parsed = JSON.parse(raw) as Partial<PersistedDatabase>;
+      const mergedUpdater = {
+        ...defaults.settings.updater,
+        ...(parsed.settings?.updater || {}),
+      };
+      if (!mergedUpdater.repoUrl) {
+        mergedUpdater.repoUrl = DEFAULT_UPDATER_REPO_URL;
+      }
       return {
         settings: {
           ...defaults.settings,
           ...(parsed.settings || {}),
-          updater: {
-            ...defaults.settings.updater,
-            ...(parsed.settings?.updater || {}),
-          },
+          updater: mergedUpdater,
         },
         operationHistory: Array.isArray(parsed.operationHistory) ? parsed.operationHistory : [],
         terminalHistory: Array.isArray(parsed.terminalHistory) ? parsed.terminalHistory : [],

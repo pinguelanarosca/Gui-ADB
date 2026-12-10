@@ -41,3 +41,14 @@ Todos os 12 cenários obrigatórios estão cobertos por testes automatizados rea
 | 11. Reinicialização automática | Aciona reinicialização automática controlada após validação do build | Teste `3, 4, 10, 11` |
 | 12. Atualização durante ops ADB | Estado `waiting_adb` aguarda `OperationQueue.waitUntilIdle()` antes de substituir/reiniciar | Teste `12` |
 | Extra: Árvore local modificada | Recusa sobrescrever alterações locais não versionadas (`git status --porcelain`) | Teste de proteção local |
+| Extra: Repositório padrão | Configura `https://github.com/pinguelanarosca/Gui-ADB.git` como origem padrão | Teste de configuração padrão em `gitUpdater.test.ts` |
+
+---
+
+## 3. Empacotamento e Ciclo de Vida no Ubuntu
+
+| Artefato | Responsabilidade | Validação |
+|----------|------------------|-----------|
+| `install.sh` + `scripts/install-ubuntu.sh` | Instala `adb`, `scrcpy`, `git`, `Node.js 20+`, `udev`, dependências npm, build, `systemd --user`, `.desktop` e valida `/api/health` | Sintaxe validada com `bash -n`; execução real depende de host Ubuntu desktop |
+| `uninstall.sh` + `scripts/uninstall-ubuntu.sh` | Para serviços/processos e remove atalho, ícone, binários, temporários e `~/.local/share/adb-control-center` (`--keep-data`, `--all`) | Sintaxe validada com `bash -n`; execução real depende de host Ubuntu desktop |
+

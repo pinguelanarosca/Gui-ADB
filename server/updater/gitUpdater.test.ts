@@ -328,3 +328,33 @@ test('Proteção contra sobrescrita silenciosa de alterações locais não versi
   assert.ok(res.lastError?.includes('alteração(ões) local(is) não versionada(s)'));
   assert.equal(fs.readFileSync(path.join(appDir, 'app.txt'), 'utf-8'), 'local-uncommitted-edit');
 });
+
+test('Repositório padrão de atualizações aponta para pinguelanarosca/Gui-ADB.git', async (t) => {
+  const { createDefaultDb, DEFAULT_UPDATER_REPO_URL } = await import('../storage');
+  assert.equal(DEFAULT_UPDATER_REPO_URL, 'https://github.com/pinguelanarosca/Gui-ADB.git');
+
+  const defaults = createDefaultDb();
+  assert.equal(defaults.settings.updater.repoUrl, 'https://github.com/pinguelanarosca/Gui-ADB.git');
+  assert.equal(defaults.settings.updater.branch, 'main');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'adb-cc-store-default-'));
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  fs.writeFileSync(
+    path.join(tmpDir, 'adb-control-center.json'),
+    JSON.stringify({
+      settings: {
+        updater: {
+          autoUpdateEnabled: true,
+          checkIntervalMinutes: 30,
+          remoteName: 'origin',
+          repoUrl: '',
+          branch: 'main',
+        },
+      },
+    }),
+  );
+
+  const loaded = new LocalStore(tmpDir);
+  assert.equal(loaded.getSettings().updater.repoUrl, 'https://github.com/pinguelanarosca/Gui-ADB.git');
+});

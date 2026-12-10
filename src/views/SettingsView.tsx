@@ -288,7 +288,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ updaterStatus, onRef
               <input
                 id="upd-repo"
                 type="text"
-                placeholder="https://github.com/sua-org/adb-control-center.git"
+                placeholder="https://github.com/pinguelanarosca/Gui-ADB.git"
                 value={settings.updater.repoUrl}
                 onChange={(e) =>
                   setSettings({
@@ -395,17 +395,28 @@ export const SettingsView: React.FC<SettingsViewProps> = ({ updaterStatus, onRef
       )}
 
       {/* Ubuntu Desktop Integration Card */}
-      <div className="rounded-2xl border border-white/[0.07] bg-[#121420] p-5 space-y-2.5">
+      <div className="rounded-2xl border border-white/[0.07] bg-[#121420] p-5 space-y-3">
         <div className="flex items-center gap-2 text-sm font-bold text-white">
           <Terminal className="h-4 w-4 text-sky-400" />
-          Instalação no Ubuntu (Atalho no Menu & Segundo Plano)
+          Instalador & Desinstalador Automático (Ubuntu)
         </div>
         <p className="text-xs text-slate-400 leading-relaxed">
-          Para instalar o ADB Control Center no Ubuntu com atalho no menu de aplicativos (<span className="font-mono">.desktop</span>), serviço em segundo plano via <span className="font-mono">systemd --user</span> (sem manter terminal aberto) e ligação exclusiva em <span className="font-mono">127.0.0.1</span>, execute o instalador incluído no projeto:
+          O instalador instala automaticamente todas as dependências (<span className="font-mono">adb</span>, <span className="font-mono">scrcpy</span>, <span className="font-mono">git</span>, <span className="font-mono">Node.js 20+</span>), regras USB <span className="font-mono">udev</span>, atalho <span className="font-mono">.desktop</span> no menu, serviço em segundo plano via <span className="font-mono">systemd --user</span> (sem terminal aberto) e configura atualizações via <span className="font-mono">pinguelanarosca/Gui-ADB</span>:
         </p>
-        <pre className="rounded-xl bg-[#090A10] border border-white/[0.06] p-3 font-mono text-xs text-violet-300 overflow-x-auto">
-          bash scripts/install-ubuntu.sh
-        </pre>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          <div>
+            <div className="text-[11px] font-medium text-slate-400 mb-1">Instalar tudo e deixar pronto para uso:</div>
+            <pre className="rounded-xl bg-[#090A10] border border-white/[0.06] p-3 font-mono text-xs text-violet-300 overflow-x-auto">
+              bash install.sh
+            </pre>
+          </div>
+          <div>
+            <div className="text-[11px] font-medium text-slate-400 mb-1">Desinstalar e limpar tudo (ou use <span className="font-mono">--keep-data</span>):</div>
+            <pre className="rounded-xl bg-[#090A10] border border-white/[0.06] p-3 font-mono text-xs text-rose-300 overflow-x-auto">
+              bash uninstall.sh
+            </pre>
+          </div>
+        </div>
       </div>
     </div>
   );

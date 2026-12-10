@@ -39,3 +39,19 @@ Pipeline autônomo completo: **detectar → baixar em staging → atualizar depe
 4. **Drenagem de Operações ADB**: Se houver operações ADB ativas ou na fila (`opQueue.getActiveCount() > 0`), entra no estado `waiting_adb` e aguarda `opQueue.waitUntilIdle()` antes de instalar e reiniciar.
 5. **Preservação de Dados & Rollback Automático**: Copia a última versão funcional para `.updater-backup/` preservando `data/` (configurações, histórico e favoritos). Caso a instalação ou a inicialização da nova versão falhe, executa `performRollback()` restaurando os arquivos e o commit anterior automaticamente.
 6. **Reinicialização Autônoma sem Terminal**: Em Ubuntu com `systemd --user` (`ADB_CC_MANAGED_BY_SYSTEMD=1`), encerra o processo limpo após validação para que o `systemd` reinicie a nova versão automaticamente, ou reinicia em processo desacoplado (`detached: true`) sem abrir janela de terminal.
+7. **Repositório Oficial Padrão**: Configurado por padrão para `https://github.com/pinguelanarosca/Gui-ADB.git` (branch `main`), tanto no armazenamento inicial (`server/storage.ts`) quanto no instalador Ubuntu.
+
+---
+
+## 5. Instalador e Desinstalador Automatizados para Ubuntu
+
+- **Instalador (`install.sh` / `scripts/install-ubuntu.sh`)**:
+  - Instala pacotes de sistema ausentes via `apt-get` (`android-tools-adb`, `scrcpy`, `git`, `curl`, `rsync`, `ca-certificates`) e `Node.js 20 LTS` quando ausente ou inferior à versão 20.
+  - Configura regras `udev` (`/etc/udev/rules.d/51-android.rules`) e adiciona o usuário ao grupo `plugdev` para acesso USB sem `root`.
+  - Copia ou clona o código para `~/.local/share/adb-control-center/app`, configura o remoto `origin` como `https://github.com/pinguelanarosca/Gui-ADB.git`, executa `npm ci`/`npm install` e `npm run build`.
+  - Instala o ícone SVG, o atalho `.desktop` no menu de aplicativos, os comandos `~/.local/bin/adb-control-center` e `~/.local/bin/adb-control-center-uninstall`, e o serviço `systemd --user` vinculado a `127.0.0.1:3000`.
+  - Inicia `adb start-server` e o serviço da aplicação, validando `/api/health` ao final.
+- **Desinstalador (`uninstall.sh` / `scripts/uninstall-ubuntu.sh`)**:
+  - Interrompe e desabilita o serviço `systemd --user` e processos do servidor em execução.
+  - Remove serviço, atalho `.desktop`, ícone, executáveis em `~/.local/bin`, temporários em `/tmp/adb-control-center-uploads` e todo o diretório `~/.local/share/adb-control-center` (suporta `--keep-data` para preservar `data/` e `--all`/`--purge-system` para remover a regra `udev` gerenciada).
+
