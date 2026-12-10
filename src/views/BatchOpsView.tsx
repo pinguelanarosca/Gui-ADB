@@ -1,0 +1,224 @@
+import { ArrowLeftRight, CheckCircle2, Layers, Play, X, XCircle } from 'lucide-react';
+import React, { useState } from 'react';
+import { api } from '../api/client';
+import { ConfirmBatchModal } from '../components/ConfirmBatchModal';
+import { OperationJob, OperationType } from '../types/adb';
+import { translateOperationStatus } from '../utils/formatters';
+
+interface BatchOpsViewProps {
+  serial: string | null;
+  userId: number;
+  activeJobs: OperationJob[];
+  recentJobs: OperationJob[];
+  onCancelJob: (id: string) => void;
+  onJobEnqueued: () => void;
+}
+
+export const BatchOpsView: React.FC<BatchOpsViewProps> = ({
+  serial,
+  userId,
+  activeJobs,
+  recentJobs,
+  onCancelJob,
+  onJobEnqueued,
+}) => {
+  const [title, setTitle] = useState('Operação em Lote Personalizada');
+  const [opType, setOpType] = useState<OperationType>('app_disable');
+  const [targetsText, setTargetsText] = useState('');
+  const [confirmOpen, setConfirmOpen] = useState(false);
+
+  const parsedTargets = targetsText
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const isDestructive =
+    opType === 'app_uninstall' ||
+    opType === 'app_disable' ||
+    opType === 'app_clear_data' ||
+    opType === 'file_delete';
+
+  const handleLaunchBatch = async () => {
+    if (!serial || parsedTargets.length === 0) return;
+    await api.enqueueOperation({
+      title: title.trim() || 'Lote personalizado',
+      type: opType,
+      deviceSerial: serial,
+      userId,
+      destructive: isDestructive,
+      items: parsedTargets.map((t) => ({ target: t })),
+    });
+    setConfirmOpen(false);
+    setTargetsText('');
+    onJobEnqueued();
+  };
+
+  const allQueue = [...activeJobs, ...recentJobs.filter((r) => !activeJobs.some((a) => a.id === r.id)).slice(0, 10)];
+
+  return (
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+      {/* Batch Builder */}
+      <div className="lg:col-span-5 rounded-2xl border border-white/[0.07] bg-[#121420] p-5 space-y-4">
+        <div className="flex items-center gap-2 text-sm font-bold text-white">
+          <Layers className="h-4 w-4 text-violet-400" />
+          Montar Fila de Operação em Massa
+        </div>
+
+        <div className="space-y-3 text-xs">
+          <div>
+            <label htmlFor="batch-title" className="block text-slate-400 mb-1">
+              Nome da operação
+            </label>
+            <input
+              id="batch-title"
+              type="text"
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              className="w-full rounded-xl border border-white/10 bg-[#0B0C14] px-3 py-2 text-white focus:border-violet-500 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="batch-type" className="block text-slate-400 mb-1">
+              Ação em lote
+            </label>
+            <select
+              id="batch-type"
+              value={opType}
+              onChange={(e) => setOpType(e.target.value as OperationType)}
+              className="w-full rounded-xl border border-white/10 bg-[#0B0C14] px-3 py-2 text-white focus:border-violet-500 focus:outline-none"
+            >
+              <option value="app_disable">Desativar pacotes (pm disable-user)</option>
+              <option value="app_enable">Reativar pacotes (pm enable)</option>
+              <option value="app_uninstall">Desinstalar pacotes (pm uninstall --user)</option>
+              <option value="app_restore">Restaurar pacotes removidos (install-existing)</option>
+              <option value="app_export_apk">Exportar APKs em lote</option>
+              <option value="app_clear_cache">Limpar cache externo de pacotes</option>
+              <option value="app_clear_data">Limpar dados integrais de pacotes (DESTRUTIVO)</option>
+              <option value="process_force_stop">Forçar parada de processos (am force-stop)</option>
+              <option value="file_delete">Excluir caminhos em /sdcard/ (DESTRUTIVO)</option>
+            </select>
+          </div>
+
+          <div>
+            <label htmlFor="batch-targets" className="block text-slate-400 mb-1">
+              Lista de alvos (1 por linha — pacote ou caminho)
+            </label>
+            <textarea
+              id="batch-targets"
+              rows={7}
+              placeholder={'com.example.bloatware1\ncom.example.bloatware2'}
+              value={targetsText}
+              onChange={(e) => setTargetsText(e.target.value)}
+              className="w-full rounded-xl border border-white/10 bg-[#0B0C14] p-3 font-mono text-xs text-white placeholder-slate-600 focus:border-violet-500 focus:outline-none"
+            />
+          </div>
+
+          <button
+            type="button"
+            disabled={!serial || parsedTargets.length === 0}
+            onClick={() => (isDestructive ? setConfirmOpen(true) : void handleLaunchBatch())}
+            className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-violet-600 px-4 py-2.5 text-xs font-semibold text-white hover:bg-violet-500 disabled:opacity-40"
+          >
+            <Play className="h-3.5 w-3.5" />
+            Enfileirar Lote ({parsedTargets.length} item(ns))
+          </button>
+        </div>
+      </div>
+
+      {/* Live Queue & Detailed Item Results */}
+      <div className="lg:col-span-7 rounded-2xl border border-white/[0.07] bg-[#121420] p-5 space-y-4">
+        <div className="flex items-center justify-between">
+          <div className="flex items-center gap-2 text-sm font-bold text-white">
+            <ArrowLeftRight className="h-4 w-4 text-sky-400" />
+            Monitor da Fila de Execução
+          </div>
+          <span className="text-xs text-slate-400 tabular-nums">
+            {activeJobs.length} ativa(s)
+          </span>
+        </div>
+
+        <div className="space-y-3 max-h-[600px] overflow-y-auto">
+          {allQueue.length === 0 ? (
+            <div className="py-10 text-center text-xs text-slate-500">
+              A fila está vazia. Enfileire operações aqui ou a partir dos módulos de Aplicativos, Limpeza e Permissões.
+            </div>
+          ) : (
+            allQueue.map((job) => (
+              <div key={job.id} className="rounded-xl border border-white/[0.06] bg-[#0B0C14] p-4 space-y-2.5">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="text-xs font-bold text-white">{job.title}</div>
+                    <div className="text-[11px] text-slate-400 font-mono mt-0.5">
+                      Dispositivo: {job.deviceSerial} · Usuário {job.userId} · {job.completedItems}/{job.totalItems}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-medium text-violet-300">
+                      {translateOperationStatus(job.status)}
+                    </span>
+                    {(job.status === 'pending' || job.status === 'running') && (
+                      <button
+                        type="button"
+                        onClick={() => onCancelJob(job.id)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                      >
+                        <X className="h-3 w-3" />
+                        Cancelar
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                <div className="h-1.5 w-full rounded-full bg-[#191C2D] overflow-hidden">
+                  <div
+                    className={`h-full transition-all ${
+                      job.status === 'failed'
+                        ? 'bg-rose-500'
+                        : job.status === 'completed'
+                          ? 'bg-emerald-500'
+                          : 'bg-violet-500'
+                    }`}
+                    style={{ width: `${job.progress}%` }}
+                  />
+                </div>
+
+                {job.results.length > 0 && (
+                  <div className="max-h-36 overflow-y-auto space-y-1 pt-1 text-[11px] font-mono">
+                    {job.results.map((r, i) => (
+                      <div key={`${r.target}-${i}`} className="flex items-start justify-between gap-2">
+                        <span className="flex items-center gap-1.5 text-slate-200 truncate">
+                          {r.success ? (
+                            <CheckCircle2 className="h-3 w-3 text-emerald-400 shrink-0" />
+                          ) : (
+                            <XCircle className="h-3 w-3 text-rose-400 shrink-0" />
+                          )}
+                          <span className="truncate">{r.target}</span>
+                        </span>
+                        <span className="text-slate-400 shrink-0 truncate max-w-[240px]">{r.message}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+
+      {serial && (
+        <ConfirmBatchModal
+          open={confirmOpen}
+          title={`Confirmar: ${title}`}
+          description="Você está prestes a executar uma operação em lote marcada como potencialmente destrutiva."
+          deviceSerial={serial}
+          userId={userId}
+          targets={parsedTargets}
+          destructive
+          onCancel={() => setConfirmOpen(false)}
+          onConfirm={() => void handleLaunchBatch()}
+        />
+      )}
+    </div>
+  );
+};

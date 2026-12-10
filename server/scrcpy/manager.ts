@@ -1,0 +1,121 @@
+import { ChildProcess, spawn } from 'child_process';
+import fs from 'fs';
+import path from 'path';
+import { isValidDeviceSerial } from '../adb/safety';
+
+export interface ScrcpyOptions {
+  serial: string;
+  maxSize?: number;
+  videoBitRateMbps?: number;
+  maxFps?: number;
+  stayAwake?: boolean;
+  turnScreenOff?: boolean;
+  showTouches?: boolean;
+  noAudio?: boolean;
+  borderless?: boolean;
+  recordFile?: string;
+}
+
+export interface ScrcpySessionInfo {
+  id: string;
+  serial: string;
+  pid: number | undefined;
+  startedAt: string;
+  options: ScrcpyOptions;
+  recordingPath?: string;
+  logs: string[];
+}
+
+export class ScrcpyManager {
+  private sessions = new Map<string, { proc: ChildProcess; info: ScrcpySessionInfo }>();
+
+  getSessions(): ScrcpySessionInfo[] {
+    return Array.from(this.sessions.values()).map((s) => s.info);
+  }
+
+  startSession(opts: ScrcpyOptions, exportDir: string): ScrcpySessionInfo {
+    if (!isValidDeviceSerial(opts.serial)) {
+      throw new Error('Serial do dispositivo inválido.');
+    }
+
+    // Stop existing session on the same device
+    if (this.sessions.has(opts.serial)) {
+      this.stopSession(opts.serial);
+    }
+
+    const args: string[] = ['--serial', opts.serial];
+
+    if (opts.maxSize && Number.isFinite(opts.maxSize) && opts.maxSize >= 360 && opts.maxSize <= 2560) {
+      args.push('--max-size', String(Math.round(opts.maxSize)));
+    }
+    if (opts.videoBitRateMbps && Number.isFinite(opts.videoBitRateMbps) && opts.videoBitRateMbps >= 1 && opts.videoBitRateMbps <= 50) {
+      args.push('--video-bit-rate', `${Math.round(opts.videoBitRateMbps)}M`);
+    }
+    if (opts.maxFps && Number.isFinite(opts.maxFps) && opts.maxFps >= 15 && opts.maxFps <= 120) {
+      args.push('--max-fps', String(Math.round(opts.maxFps)));
+    }
+    if (opts.stayAwake) args.push('--stay-awake');
+    if (opts.turnScreenOff) args.push('--turn-screen-off');
+    if (opts.showTouches) args.push('--show-touches');
+    if (opts.noAudio) args.push('--no-audio');
+    if (opts.borderless) args.push('--window-borderless');
+
+    let recordingPath: string | undefined;
+    if (opts.recordFile) {
+      const safeName = path.basename(opts.recordFile).replace(/[^a-zA-Z0-9._-]/g, '_');
+      const finalName = safeName.endsWith('.mp4') ? safeName : `${safeName}.mp4`;
+      fs.mkdirSync(exportDir, { recursive: true });
+      recordingPath = path.resolve(exportDir, finalName);
+      if (!recordingPath.startsWith(path.resolve(exportDir) + path.sep)) {
+        throw new Error('Caminho de gravação inválido.');
+      }
+      args.push('--record', recordingPath);
+    }
+
+    const proc = spawn('scrcpy', args, { shell: false });
+    const info: ScrcpySessionInfo = {
+      id: `scrcpy-${Date.now()}`,
+      serial: opts.serial,
+      pid: proc.pid,
+      startedAt: new Date().toISOString(),
+      options: opts,
+      recordingPath,
+      logs: [],
+    };
+
+    const appendLog = (chunk: Buffer) => {
+      const lines = chunk.toString('utf-8').split(/\r?\n/).filter(Boolean);
+      info.logs = [...info.logs, ...lines].slice(-50);
+    };
+
+    proc.stdout?.on('data', appendLog);
+    proc.stderr?.on('data', appendLog);
+
+    proc.on('error', (err) => {
+      info.logs.push(`Erro ao iniciar scrcpy: ${err.message}`);
+      this.sessions.delete(opts.serial);
+    });
+
+    proc.on('exit', (code) => {
+      info.logs.push(`scrcpy finalizado (código ${code ?? 0})`);
+      this.sessions.delete(opts.serial);
+    });
+
+    this.sessions.set(opts.serial, { proc, info });
+    return info;
+  }
+
+  stopSession(serial: string): boolean {
+    const entry = this.sessions.get(serial);
+    if (!entry) return false;
+    entry.proc.kill('SIGTERM');
+    this.sessions.delete(serial);
+    return true;
+  }
+
+  stopAll(): void {
+    for (const serial of this.sessions.keys()) {
+      this.stopSession(serial);
+    }
+  }
+}

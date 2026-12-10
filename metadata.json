@@ -1,0 +1,6 @@
+{
+  "name": "ADB Control Center",
+  "description": "Central gráfica avançada de administração, limpeza, diagnóstico e gerenciamento de dispositivos Android via ADB e scrcpy para Ubuntu.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

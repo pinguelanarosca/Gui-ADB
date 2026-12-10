@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="16" fill="#131524"/>
+  <rect x="1.5" y="1.5" width="61" height="61" rx="14.5" stroke="#8B5CF6" stroke-opacity="0.35" stroke-width="1.5"/>
+  <path d="M21.5 18.5L17.5 12.5" stroke="#A78BFA" stroke-width="3" stroke-linecap="round"/>
+  <path d="M42.5 18.5L46.5 12.5" stroke="#A78BFA" stroke-width="3" stroke-linecap="round"/>
+  <path d="M14 40C14 27.8497 22.0589 19 32 19C41.9411 19 50 27.8497 50 40V43C50 44.6569 48.6569 46 47 46H17C15.3431 46 14 44.6569 14 43V40Z" fill="url(#androidGrad)"/>
+  <circle cx="24" cy="33" r="2.75" fill="#090A10"/>
+  <circle cx="40" cy="33" r="2.75" fill="#090A10"/>
+  <defs>
+    <linearGradient id="androidGrad" x1="14" y1="19" x2="50" y2="46" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#C084FC"/>
+      <stop offset="1" stop-color="#7C3AED"/>
+    </linearGradient>
+  </defs>
+</svg>

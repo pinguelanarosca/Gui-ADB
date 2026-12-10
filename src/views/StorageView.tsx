@@ -1,0 +1,312 @@
+import { Copy, FileWarning, Folder, HardDrive, RefreshCw, Trash2 } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { api } from '../api/client';
+import { ConfirmBatchModal } from '../components/ConfirmBatchModal';
+import { StorageAnalysisResult } from '../types/adb';
+import { formatBytes, formatTimestamp } from '../utils/formatters';
+
+interface StorageViewProps {
+  serial: string | null;
+  userId: number;
+  onJobEnqueued: () => void;
+}
+
+export const StorageView: React.FC<StorageViewProps> = ({ serial, userId, onJobEnqueued }) => {
+  const [scanPath, setScanPath] = useState('/sdcard');
+  const [minLargeMb, setMinLargeMb] = useState(25);
+  const [analysis, setAnalysis] = useState<StorageAnalysisResult | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [tab, setTab] = useState<'large' | 'duplicates' | 'folders'>('large');
+
+  const runAnalysis = async () => {
+    if (!serial) return;
+    setLoading(true);
+    setSelectedPaths(new Set());
+    try {
+      const res = await api.analyzeStorage(serial, scanPath, minLargeMb);
+      setAnalysis(res.analysis);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void runAnalysis();
+  }, [serial]);
+
+  const togglePath = (p: string) => {
+    setSelectedPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(p)) next.delete(p);
+      else next.add(p);
+      return next;
+    });
+  };
+
+  const handleDeleteSelected = async () => {
+    if (!serial || selectedPaths.size === 0) return;
+    const targets = Array.from(selectedPaths);
+    await api.enqueueOperation({
+      title: `Exclusão de arquivos (${targets.length})`,
+      type: 'file_delete',
+      deviceSerial: serial,
+      userId,
+      destructive: true,
+      items: targets.map((t) => ({ target: t })),
+    });
+    setConfirmOpen(false);
+    setSelectedPaths(new Set());
+    onJobEnqueued();
+    setTimeout(() => void runAnalysis(), 1500);
+  };
+
+  if (!serial) {
+    return (
+      <div className="rounded-2xl border border-white/[0.07] bg-[#121420] p-8 text-center text-sm text-slate-400">
+        Conecte um dispositivo Android para analisar o armazenamento, arquivos grandes e duplicados.
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-4">
+      {/* Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-white/[0.07] bg-[#121420] p-4">
+        <div className="flex flex-wrap items-center gap-3">
+          <div>
+            <label htmlFor="storage-path" className="block text-[11px] text-slate-400 mb-1">
+              Diretório raiz
+            </label>
+            <input
+              id="storage-path"
+              type="text"
+              value={scanPath}
+              onChange={(e) => setScanPath(e.target.value)}
+              className="rounded-xl border border-white/10 bg-[#0B0C14] px-3 py-1.5 font-mono text-xs text-white focus:border-violet-500 focus:outline-none"
+            />
+          </div>
+          <div>
+            <label htmlFor="min-mb" className="block text-[11px] text-slate-400 mb-1">
+              Arquivo grande (MB ≥)
+            </label>
+            <input
+              id="min-mb"
+              type="number"
+              min={1}
+              value={minLargeMb}
+              onChange={(e) => setMinLargeMb(Number(e.target.value) || 10)}
+              className="w-24 rounded-xl border border-white/10 bg-[#0B0C14] px-3 py-1.5 font-mono text-xs text-white focus:border-violet-500 focus:outline-none"
+            />
+          </div>
+          <button
+            type="button"
+            onClick={runAnalysis}
+            disabled={loading}
+            className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-violet-600 px-4 py-2 text-xs font-semibold text-white hover:bg-violet-500 disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+            {loading ? 'Analisando...' : 'Analisar Agora'}
+          </button>
+        </div>
+
+        {selectedPaths.size > 0 && (
+          <button
+            type="button"
+            onClick={() => setConfirmOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            Excluir {selectedPaths.size} Selecionado(s)
+          </button>
+        )}
+      </div>
+
+      {/* Tabs */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-1 rounded-xl bg-[#121420] p-1 border border-white/[0.07]">
+          <button
+            type="button"
+            onClick={() => setTab('large')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
+              tab === 'large' ? 'bg-violet-600 text-white' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <FileWarning className="h-3.5 w-3.5" />
+            Arquivos Grandes ({analysis?.largeFiles.length ?? 0})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('duplicates')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
+              tab === 'duplicates' ? 'bg-violet-600 text-white' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <Copy className="h-3.5 w-3.5" />
+            Duplicados MD5 ({analysis?.duplicateGroups.length ?? 0})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('folders')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium ${
+              tab === 'folders' ? 'bg-violet-600 text-white' : 'text-slate-400 hover:text-white'
+            }`}
+          >
+            <Folder className="h-3.5 w-3.5" />
+            Pastas ({analysis?.directories.length ?? 0})
+          </button>
+        </div>
+
+        {analysis && (
+          <div className="text-xs text-slate-400 tabular-nums">
+            {analysis.totalScannedFiles} arquivos analisados em <span className="font-mono text-slate-200">{analysis.scannedPath}</span>
+          </div>
+        )}
+      </div>
+
+      {/* Tab Content */}
+      {tab === 'large' && (
+        <div className="rounded-2xl border border-white/[0.07] bg-[#121420] overflow-hidden">
+          <div className="overflow-x-auto max-h-[520px] overflow-y-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="sticky top-0 bg-[#161929] text-slate-400 border-b border-white/[0.06]">
+                <tr>
+                  <th className="w-10 px-4 py-3" />
+                  <th className="px-3 py-3 font-semibold">Arquivo</th>
+                  <th className="px-3 py-3 font-semibold">Modificado</th>
+                  <th className="px-4 py-3 font-semibold text-right">Tamanho</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/[0.05]">
+                {(analysis?.largeFiles || []).length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="px-4 py-8 text-center text-slate-400">
+                      {loading ? 'Buscando arquivos...' : `Nenhum arquivo maior ou igual a ${minLargeMb} MB encontrado.`}
+                    </td>
+                  </tr>
+                ) : (
+                  analysis?.largeFiles.map((f) => (
+                    <tr key={f.path} className="hover:bg-white/[0.02]">
+                      <td className="px-4 py-2.5">
+                        <input
+                          type="checkbox"
+                          checked={selectedPaths.has(f.path)}
+                          onChange={() => togglePath(f.path)}
+                          aria-label={`Selecionar ${f.name}`}
+                          className="rounded border-white/20 bg-[#0B0C14] accent-violet-600"
+                        />
+                      </td>
+                      <td className="px-3 py-2.5 max-w-md">
+                        <div className="font-medium text-white truncate">{f.name}</div>
+                        <div className="text-[11px] font-mono text-slate-500 truncate">{f.path}</div>
+                      </td>
+                      <td className="px-3 py-2.5 font-mono text-slate-400 whitespace-nowrap">
+                        {f.modifiedAt ? formatTimestamp(f.modifiedAt) : '—'}
+                      </td>
+                      <td className="px-4 py-2.5 text-right font-mono tabular-nums font-semibold text-violet-300 whitespace-nowrap">
+                        {formatBytes(f.sizeBytes)}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {tab === 'duplicates' && (
+        <div className="space-y-3">
+          {(analysis?.duplicateGroups || []).length === 0 ? (
+            <div className="rounded-2xl border border-white/[0.07] bg-[#121420] p-8 text-center text-xs text-slate-400">
+              {loading ? 'Verificando assinaturas MD5...' : 'Nenhum grupo de arquivos duplicados encontrado.'}
+            </div>
+          ) : (
+            analysis?.duplicateGroups.map((group) => (
+              <div
+                key={group.signature}
+                className="rounded-2xl border border-white/[0.07] bg-[#121420] p-4 space-y-2.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div>
+                    <span className="font-semibold text-white">{group.files.length} cópias idênticas</span>
+                    <span className="text-slate-500 font-mono ml-2">MD5: {group.signature}</span>
+                  </div>
+                  <span className="font-mono tabular-nums text-amber-400">
+                    Desperdício recuperável: {formatBytes(group.totalWastedBytes)}
+                  </span>
+                </div>
+                <div className="space-y-1.5">
+                  {group.files.map((file, idx) => (
+                    <label
+                      key={file.path}
+                      className="flex items-center justify-between gap-3 rounded-xl bg-[#0B0C14] px-3 py-2 text-xs cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2.5 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={selectedPaths.has(file.path)}
+                          onChange={() => togglePath(file.path)}
+                          className="rounded border-white/20 bg-[#0B0C14] accent-violet-600"
+                        />
+                        <span className="font-mono text-slate-200 truncate">{file.path}</span>
+                      </span>
+                      <span className="text-[11px] text-slate-500 shrink-0">
+                        {idx === 0 ? 'Original sugerido' : 'Cópia'} · {formatBytes(group.sizeBytes)}
+                      </span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      )}
+
+      {tab === 'folders' && (
+        <div className="rounded-2xl border border-white/[0.07] bg-[#121420] p-4 space-y-2.5">
+          {(analysis?.directories || []).map((dir) => {
+            const maxSize = analysis?.directories[0]?.sizeBytes || 1;
+            const pct = Math.max(2, Math.round((dir.sizeBytes / maxSize) * 100));
+            return (
+              <div key={dir.path} className="space-y-1">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-mono text-slate-200 flex items-center gap-2">
+                    <HardDrive className="h-3.5 w-3.5 text-violet-400" />
+                    {dir.path}
+                  </span>
+                  <span className="font-mono tabular-nums text-slate-300">{formatBytes(dir.sizeBytes)}</span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-[#0B0C14] overflow-hidden">
+                  <div className="h-full bg-violet-500 rounded-full" style={{ width: `${pct}%` }} />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {analysis && analysis.limitations.length > 0 && (
+        <div className="rounded-xl border border-white/[0.06] bg-[#121420] px-4 py-3 text-[11px] text-slate-400 space-y-1">
+          {analysis.limitations.map((l) => (
+            <div key={l}>· {l}</div>
+          ))}
+        </div>
+      )}
+
+      <ConfirmBatchModal
+        open={confirmOpen}
+        title="Confirmar exclusão permanente de arquivos"
+        description="Os arquivos selecionados no armazenamento do Android serão excluídos permanentemente."
+        deviceSerial={serial}
+        userId={userId}
+        targets={Array.from(selectedPaths)}
+        destructive
+        confirmLabel="Excluir Arquivos"
+        onCancel={() => setConfirmOpen(false)}
+        onConfirm={() => void handleDeleteSelected()}
+      />
+    </div>
+  );
+};
