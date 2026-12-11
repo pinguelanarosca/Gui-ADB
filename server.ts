@@ -162,7 +162,7 @@ const updater = new GitAutoUpdater(appDir, store, undefined, {
         const readyFile = path.join(dataDir, `updater-ready-${Date.now()}.json`);
         const trustedRuntime = prepareTrustedSupervisorRuntime(dir, backupDir, dataDir);
         const systemdMode = process.env.ADB_CC_MANAGED_BY_SYSTEMD === '1';
-        const scopeUnit = `adb-cc-supervisor-${Date.now()}`;
+        const scopeUnit = `adb-cc-supervisor-${Date.now()}.scope`;
         const useSystemdScope = systemdMode && hasSystemdRunUser();
 
         const handoff: SupervisorHandoff = {
