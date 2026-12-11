@@ -4,6 +4,7 @@ import {
   AdvancedSettingsSnapshot,
   AndroidFileEntry,
   AndroidUser,
+  AppMetadataBatchItem,
   AppOpInfo,
   AppPermissionInfo,
   AppSettings,
@@ -82,6 +83,21 @@ export const api = {
 
   listApps: (serial: string, userId = 0) =>
     requestJson<{ apps: InstalledApp[] }>(`/api/devices/${encodeURIComponent(serial)}/apps?userId=${userId}`),
+
+  fetchAppsMetadataBatch: (serial: string, packages: string[], userId = 0, signal?: AbortSignal) =>
+    requestJson<{ items: AppMetadataBatchItem[] }>(
+      `/api/devices/${encodeURIComponent(serial)}/apps/metadata/batch`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ packages, userId }),
+        signal,
+      },
+    ),
+
+  getAppIconUrl: (serial: string, packageName: string, userId = 0, version?: string) =>
+    `/api/devices/${encodeURIComponent(serial)}/apps/${encodeURIComponent(packageName)}/icon?userId=${userId}${
+      version ? `&v=${encodeURIComponent(version)}` : ''
+    }`,
 
   getAppDetails: (serial: string, packageName: string) =>
     requestJson<{ details: Record<string, string>; permissions: AppPermissionInfo[] }>(

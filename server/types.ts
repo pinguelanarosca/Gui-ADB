@@ -122,6 +122,19 @@ export interface InstalledApp {
   uid?: string;
   targetSdk?: number;
   userId: number;
+  appName?: string | null;
+  hasIcon?: boolean;
+  metadataStatus?: 'pending' | 'ready' | 'unavailable';
+  metadataVersion?: string;
+}
+
+export interface AppMetadataBatchItem {
+  packageName: string;
+  userId: number;
+  appName: string | null;
+  hasIcon: boolean;
+  metadataStatus: 'ready' | 'unavailable';
+  metadataVersion?: string;
 }
 
 export interface AndroidUser {

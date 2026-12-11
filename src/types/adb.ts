@@ -5,6 +5,7 @@ export type {
   AndroidFileEntry,
   AndroidUser,
   AppCategory,
+  AppMetadataBatchItem,
   AppOpInfo,
   AppPermissionInfo,
   AppSettings,

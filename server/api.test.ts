@@ -402,4 +402,154 @@ test('API HTTP: /api/health, bloqueio Host/CSRF/CORS, validação estrita, uploa
   const delSnapRes = await fetch(`${baseUrl}/api/backups/${encodeURIComponent(snapData.fileName)}`, { method: 'DELETE' });
   assert.equal(delSnapRes.status, 200);
   assert.equal(fs.existsSync(path.join(exportDir, 'backups', '.manifests', `${snapData.fileName}.json`)), false);
+
+  // 16. Apps Manager metadata batch & icon endpoints (validation, 404 fallback, caching & serving)
+  const badBatchRes = await fetch(`${baseUrl}/api/devices/DEV123/apps/metadata/batch`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ packages: ['bad pkg!'], userId: 0 }),
+  });
+  assert.equal(badBatchRes.status, 400);
+
+  const missingIconRes = await fetch(`${baseUrl}/api/devices/DEV123/apps/com.example.missing/icon?userId=0`);
+  assert.equal(missingIconRes.status, 404);
+
+  const badIconPkgRes = await fetch(`${baseUrl}/api/devices/DEV123/apps/..%2Fetc/icon?userId=0`);
+  assert.equal(badIconPkgRes.status, 400);
+
+  const batchRes = await fetch(`${baseUrl}/api/devices/DEV123/apps/metadata/batch`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ packages: ['com.example.missing'], userId: 0 }),
+  });
+  assert.equal(batchRes.status, 200);
+  const batchJson = (await batchRes.json()) as {
+    items: Array<{ packageName: string; appName: string | null; hasIcon: boolean; metadataStatus: string }>;
+  };
+  assert.equal(batchJson.items.length, 1);
+  assert.equal(batchJson.items[0].packageName, 'com.example.missing');
+  assert.equal(batchJson.items[0].metadataStatus, 'unavailable');
+});
+
+test('API HTTP: /apps, /apps/metadata/batch e /apps/:packageName/icon hidratam nome real e servem ícone PNG por perfil', async (t) => {
+  const { AppMetadataCacheService } = await import('./adb/appMetadataCache');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'adb-cc-api-meta-test-'));
+  const dataDir = path.join(tmp, 'data');
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x01, 0x02, 0x03]);
+
+  class AppsMetaMockRunner extends AdbRunner {
+    override async runShell(_serial: string, args: string[]): Promise<ExecResult> {
+      if (args[0] === 'pm' && args[1] === 'list' && args[2] === 'packages') {
+        const uidIdx = args.indexOf('--user');
+        const uid = uidIdx >= 0 ? Number(args[uidIdx + 1]) : 0;
+        if (args.includes('-d') || args.includes('-s')) {
+          return { exitCode: 0, stdout: '', stderr: '' };
+        }
+        return {
+          exitCode: 0,
+          stdout:
+            uid === 10
+              ? 'package:/data/app/~~work/com.whatsapp/base.apk=com.whatsapp\n'
+              : 'package:/data/app/~~0/com.whatsapp/base.apk=com.whatsapp\n',
+          stderr: '',
+        };
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    }
+
+    override async runDeviceAdb(_serial: string, args: string[]): Promise<ExecResult> {
+      if (args[0] === 'pull') {
+        fs.writeFileSync(args[2], `apk:${args[1]}`);
+        return { exitCode: 0, stdout: '1 file pulled', stderr: '' };
+      }
+      return { exitCode: 0, stdout: '', stderr: '' };
+    }
+  }
+
+  const store = new LocalStore(dataDir);
+  const adb = new AppsMetaMockRunner();
+  const metadataCache = new AppMetadataCacheService(adb, dataDir, {
+    extractFromApk: (apkFile) => {
+      const tag = fs.readFileSync(apkFile, 'utf-8');
+      return {
+        appName: tag.includes('~~work') ? 'WhatsApp Work' : 'WhatsApp',
+        icon: { data: PNG_BYTES, mimeType: 'image/png', ext: 'png', entryName: 'res/mipmap-xxhdpi/ic_launcher.png' },
+      };
+    },
+  });
+
+  const opQueue = new OperationQueue(adb, store);
+  const scrcpy = new ScrcpyManager();
+  const updater = new GitAutoUpdater(tmp, store, undefined, {
+    waitForActiveAdbOps: async () => {},
+    getActiveAdbOpsCount: () => 0,
+    restartApplication: async () => ({ ok: true }),
+  });
+
+  const app = createApiApp({
+    adb,
+    store,
+    opQueue,
+    scrcpy,
+    updater,
+    bootCommit: 'deadbeef',
+    bootVersion: '1.0.0',
+    port: 3041,
+    bindHost: '127.0.0.1',
+    localOnly: true,
+    appMetadataCache: metadataCache,
+  });
+
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as net.AddressInfo).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  t.after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  // Initial /apps returns pending metadataStatus before batch
+  const initialAppsRes = await fetch(`${baseUrl}/api/devices/DEV123/apps?userId=0`);
+  assert.equal(initialAppsRes.status, 200);
+  const initialApps = (await initialAppsRes.json()) as { apps: Array<{ packageName: string; metadataStatus: string }> };
+  assert.equal(initialApps.apps[0].metadataStatus, 'pending');
+
+  // Batch extraction populates cache for userId=0 and userId=10 independently
+  const batch0Res = await fetch(`${baseUrl}/api/devices/DEV123/apps/metadata/batch`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ packages: ['com.whatsapp'], userId: 0 }),
+  });
+  assert.equal(batch0Res.status, 200);
+  const batch0 = (await batch0Res.json()) as { items: Array<{ appName: string; hasIcon: boolean }> };
+  assert.equal(batch0.items[0].appName, 'WhatsApp');
+  assert.equal(batch0.items[0].hasIcon, true);
+
+  const batch10Res = await fetch(`${baseUrl}/api/devices/DEV123/apps/metadata/batch`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ packages: ['com.whatsapp'], userId: 10 }),
+  });
+  assert.equal(batch10Res.status, 200);
+  const batch10 = (await batch10Res.json()) as { items: Array<{ appName: string; hasIcon: boolean }> };
+  assert.equal(batch10.items[0].appName, 'WhatsApp Work');
+
+  // Subsequent /apps returns hydrated metadata directly from persistent cache
+  const hydratedRes = await fetch(`${baseUrl}/api/devices/DEV123/apps?userId=0`);
+  const hydrated = (await hydratedRes.json()) as { apps: Array<{ appName: string; hasIcon: boolean; metadataStatus: string }> };
+  assert.equal(hydrated.apps[0].appName, 'WhatsApp');
+  assert.equal(hydrated.apps[0].hasIcon, true);
+  assert.equal(hydrated.apps[0].metadataStatus, 'ready');
+
+  // Icon endpoint serves PNG bytes with nosniff header
+  const iconRes = await fetch(`${baseUrl}/api/devices/DEV123/apps/com.whatsapp/icon?userId=0`);
+  assert.equal(iconRes.status, 200);
+  assert.equal(iconRes.headers.get('content-type'), 'image/png');
+  assert.equal(iconRes.headers.get('x-content-type-options'), 'nosniff');
+  const iconBuf = Buffer.from(await iconRes.arrayBuffer());
+  assert.deepEqual(iconBuf, PNG_BYTES);
 });

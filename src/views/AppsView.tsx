@@ -51,7 +51,51 @@ interface AppsViewProps {
 }
 
 type FilterMode = 'all' | 'user' | 'system' | 'essential' | 'disabled' | 'uninstalled';
-type SortKey = 'packageName' | 'category' | 'enabled';
+type SortKey = 'appName' | 'packageName' | 'category' | 'enabled';
+
+interface AppIconTileProps {
+  serial: string;
+  userId: number;
+  app: InstalledApp;
+  sizeClass?: string;
+}
+
+const AppIconTile: React.FC<AppIconTileProps> = ({
+  serial,
+  userId,
+  app,
+  sizeClass = 'h-8 w-8',
+}) => {
+  const [imgFailed, setImgFailed] = useState(false);
+
+  useEffect(() => {
+    setImgFailed(false);
+  }, [serial, userId, app.packageName, app.metadataVersion, app.hasIcon]);
+
+  if (app.hasIcon && !imgFailed) {
+    return (
+      <div
+        className={`${sizeClass} shrink-0 rounded-lg border border-white/10 bg-[#0B0C14] overflow-hidden flex items-center justify-center p-0.5`}
+      >
+        <img
+          src={api.getAppIconUrl(serial, app.packageName, userId, app.metadataVersion)}
+          alt=""
+          loading="lazy"
+          onError={() => setImgFailed(true)}
+          className="h-full w-full object-contain rounded-[5px]"
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div
+      className={`${sizeClass} shrink-0 rounded-lg border border-white/[0.08] bg-[#181B2A] flex items-center justify-center text-slate-500`}
+    >
+      <Package className="h-4 w-4" />
+    </div>
+  );
+};
 
 export const AppsView: React.FC<AppsViewProps> = ({
   serial,
@@ -69,9 +113,10 @@ export const AppsView: React.FC<AppsViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<FilterMode>('all');
-  const [sortKey, setSortKey] = useState<SortKey>('packageName');
+  const [sortKey, setSortKey] = useState<SortKey>('appName');
   const [sortAsc, setSortAsc] = useState(true);
   const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [metadataProgress, setMetadataProgress] = useState<{ resolved: number; total: number } | null>(null);
 
   const [inspectPkg, setInspectPkg] = useState<InstalledApp | null>(null);
   const [inspectDetails, setInspectDetails] = useState<Record<string, string> | null>(null);
@@ -85,6 +130,24 @@ export const AppsView: React.FC<AppsViewProps> = ({
   const [allowDowngrade, setAllowDowngrade] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const importListInputRef = useRef<HTMLInputElement>(null);
+
+  const appsRef = useRef<InstalledApp[]>([]);
+  const filterRef = useRef<FilterMode>(filter);
+  const searchRef = useRef<string>(search);
+  const metadataGenRef = useRef(0);
+  const metadataAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    appsRef.current = apps;
+  }, [apps]);
+
+  useEffect(() => {
+    filterRef.current = filter;
+  }, [filter]);
+
+  useEffect(() => {
+    searchRef.current = search;
+  }, [search]);
 
   const [exportedModalOpen, setExportedModalOpen] = useState(false);
   const [exportedApks, setExportedApks] = useState<ExportedApkEntry[]>([]);
@@ -107,23 +170,129 @@ export const AppsView: React.FC<AppsViewProps> = ({
     paramsBuilder?: (pkg: string) => Record<string, unknown>;
   } | null>(null);
 
+  const matchesFilterMode = (app: InstalledApp, mode: FilterMode, query: string): boolean => {
+    const q = query.trim().toLowerCase();
+    if (q && !(app.appName || '').toLowerCase().includes(q) && !app.packageName.toLowerCase().includes(q)) {
+      return false;
+    }
+    switch (mode) {
+      case 'user':
+        return app.category === 'user' && app.installedForUser;
+      case 'system':
+        return app.isSystem && app.installedForUser;
+      case 'essential':
+        return app.isEssential;
+      case 'disabled':
+        return !app.enabled && app.installedForUser;
+      case 'uninstalled':
+        return !app.installedForUser;
+      default:
+        return app.installedForUser;
+    }
+  };
+
+  const runProgressiveMetadataFetch = async (
+    generation: number,
+    targetSerial: string,
+    targetUserId: number,
+    initialApps: InstalledApp[],
+    signal: AbortSignal,
+  ) => {
+    const pendingInitial = initialApps.filter((a) => a.metadataStatus === 'pending');
+    if (pendingInitial.length === 0) {
+      setMetadataProgress(null);
+      return;
+    }
+
+    const total = pendingInitial.length;
+    let resolved = 0;
+    setMetadataProgress({ resolved: 0, total });
+
+    const attempted = new Set<string>();
+    const CHUNK_SIZE = 12;
+
+    try {
+      while (!signal.aborted && metadataGenRef.current === generation) {
+        const currentList = appsRef.current;
+        const remaining = currentList.filter(
+          (a) => a.metadataStatus === 'pending' && !attempted.has(a.packageName),
+        );
+        if (remaining.length === 0) break;
+
+        // Prioritize currently visible/filtered apps so user sees immediate updates first
+        const prioritized = remaining.filter((a) =>
+          matchesFilterMode(a, filterRef.current, searchRef.current),
+        );
+        const queueOrder = prioritized.length > 0 ? prioritized : remaining;
+        const chunk = queueOrder.slice(0, CHUNK_SIZE).map((a) => a.packageName);
+        for (const pkg of chunk) attempted.add(pkg);
+
+        const batchRes = await api.fetchAppsMetadataBatch(targetSerial, chunk, targetUserId, signal);
+        if (signal.aborted || metadataGenRef.current !== generation) break;
+
+        const byPkg = new Map(batchRes.items.map((item) => [item.packageName, item]));
+        setApps((prev) =>
+          prev.map((app) => {
+            const meta = byPkg.get(app.packageName);
+            if (!meta) return app;
+            return {
+              ...app,
+              appName: meta.appName,
+              hasIcon: meta.hasIcon,
+              metadataStatus: meta.metadataStatus,
+              metadataVersion: meta.metadataVersion,
+            };
+          }),
+        );
+
+        resolved = Math.min(total, resolved + chunk.length);
+        setMetadataProgress({ resolved, total });
+      }
+    } catch {
+      // Ignore abort / transient batch errors so remaining apps stay usable with fallback
+    } finally {
+      if (metadataGenRef.current === generation) {
+        setMetadataProgress(null);
+      }
+    }
+  };
+
   const loadApps = async () => {
     if (!serial) return;
+    metadataAbortRef.current?.abort();
+    const generation = ++metadataGenRef.current;
+    const controller = new AbortController();
+    metadataAbortRef.current = controller;
+
     setLoading(true);
     setError(null);
+    setMetadataProgress(null);
     try {
       const res = await api.listApps(serial, userId);
+      if (controller.signal.aborted || metadataGenRef.current !== generation) return;
+      appsRef.current = res.apps;
       setApps(res.apps);
       setSelected(new Set());
+      void runProgressiveMetadataFetch(generation, serial, userId, res.apps, controller.signal);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Falha ao carregar aplicativos.');
+      if (!controller.signal.aborted) {
+        setError(err instanceof Error ? err.message : 'Falha ao carregar aplicativos.');
+      }
     } finally {
-      setLoading(false);
+      if (metadataGenRef.current === generation) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
+    setInspectPkg(null);
+    setInspectDetails(null);
+    setInspectPerms([]);
     void loadApps();
+    return () => {
+      metadataAbortRef.current?.abort();
+    };
   }, [serial, userId]);
 
   useEffect(() => {
@@ -137,37 +306,31 @@ export const AppsView: React.FC<AppsViewProps> = ({
   }, [lastCompletedJob]);
 
   const filteredApps = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const list = apps.filter((app) => {
-      if (q && !app.packageName.toLowerCase().includes(q) && !app.apkPath.toLowerCase().includes(q)) {
-        return false;
-      }
-      switch (filter) {
-        case 'user':
-          return app.category === 'user' && app.installedForUser;
-        case 'system':
-          return app.isSystem && app.installedForUser;
-        case 'essential':
-          return app.isEssential;
-        case 'disabled':
-          return !app.enabled && app.installedForUser;
-        case 'uninstalled':
-          return !app.installedForUser;
-        default:
-          return app.installedForUser;
-      }
-    });
+    const list = apps.filter((app) => matchesFilterMode(app, filter, search));
 
     list.sort((a, b) => {
       let cmp = 0;
-      if (sortKey === 'packageName') cmp = a.packageName.localeCompare(b.packageName);
-      else if (sortKey === 'category') cmp = a.category.localeCompare(b.category);
-      else cmp = Number(a.enabled) - Number(b.enabled);
+      if (sortKey === 'appName') {
+        const nameA = (a.appName?.trim() || a.packageName).toLocaleLowerCase('pt-BR');
+        const nameB = (b.appName?.trim() || b.packageName).toLocaleLowerCase('pt-BR');
+        cmp = nameA.localeCompare(nameB, 'pt-BR') || a.packageName.localeCompare(b.packageName);
+      } else if (sortKey === 'packageName') {
+        cmp = a.packageName.localeCompare(b.packageName);
+      } else if (sortKey === 'category') {
+        cmp = a.category.localeCompare(b.category);
+      } else {
+        cmp = Number(a.enabled) - Number(b.enabled);
+      }
       return sortAsc ? cmp : -cmp;
     });
 
     return list;
   }, [apps, search, filter, sortKey, sortAsc]);
+
+  const activeInspectPkg = useMemo(() => {
+    if (!inspectPkg) return null;
+    return apps.find((a) => a.packageName === inspectPkg.packageName) || inspectPkg;
+  }, [apps, inspectPkg]);
 
   const counts = useMemo(() => {
     const installed = apps.filter((a) => a.installedForUser);
@@ -270,9 +433,18 @@ export const AppsView: React.FC<AppsViewProps> = ({
       mime = 'text/csv;charset=utf-8';
       const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
       content = [
-        'packageName,category,isSystem,isEssential,enabled,installedForUser,apkPath',
+        'appName,packageName,category,isSystem,isEssential,enabled,installedForUser,apkPath',
         ...rows.map((a) =>
-          [a.packageName, a.category, a.isSystem, a.isEssential, a.enabled, a.installedForUser, a.apkPath]
+          [
+            a.appName || a.packageName,
+            a.packageName,
+            a.category,
+            a.isSystem,
+            a.isEssential,
+            a.enabled,
+            a.installedForUser,
+            a.apkPath,
+          ]
             .map(esc)
             .join(','),
         ),
@@ -282,11 +454,11 @@ export const AppsView: React.FC<AppsViewProps> = ({
       content = [
         `# Lista de Aplicativos (${serial} · Perfil ID ${userId})`,
         '',
-        '| Pacote | Categoria | Estado | Caminho |',
-        '| --- | --- | --- | --- |',
+        '| Aplicativo | Pacote | Categoria | Estado | Caminho |',
+        '| --- | --- | --- | --- | --- |',
         ...rows.map(
           (a) =>
-            `| \`${a.packageName}\` | ${a.category} | ${a.installedForUser ? (a.enabled ? 'Ativo' : 'Desativado') : 'Removido'} | \`${a.apkPath}\` |`,
+            `| ${a.appName || a.packageName} | \`${a.packageName}\` | ${a.category} | ${a.installedForUser ? (a.enabled ? 'Ativo' : 'Desativado') : 'Removido'} | \`${a.apkPath}\` |`,
         ),
       ].join('\n');
     }
@@ -633,8 +805,8 @@ export const AppsView: React.FC<AppsViewProps> = ({
             <Search className="absolute left-3 top-2.5 h-4 w-4 text-slate-500" />
             <input
               type="text"
-              aria-label="Filtrar aplicativos por pacote"
-              placeholder="Buscar pacote (ex: com.whatsapp, miui)..."
+              aria-label="Filtrar aplicativos por nome ou pacote"
+              placeholder="Buscar nome ou pacote (ex: WhatsApp, com.whatsapp)..."
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               className="w-full rounded-xl border border-white/10 bg-[#0B0C14] pl-9 pr-3 py-2 text-xs text-white placeholder-slate-500 focus:border-violet-500 focus:outline-none"
@@ -905,11 +1077,25 @@ export const AppsView: React.FC<AppsViewProps> = ({
       )}
 
       {/* Apps Table + Inspector split */}
+      {metadataProgress && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-white/[0.06] bg-[#121420] px-3.5 py-2 text-[11px] text-slate-400">
+          <span>
+            Extraindo nomes e ícones reais dos aplicativos ({metadataProgress.resolved}/{metadataProgress.total})...
+          </span>
+          <div className="h-1.5 w-28 rounded-full bg-[#191C2D] overflow-hidden shrink-0">
+            <div
+              className="h-full bg-violet-500 transition-all"
+              style={{ width: `${Math.round((metadataProgress.resolved / metadataProgress.total) * 100)}%` }}
+            />
+          </div>
+        </div>
+      )}
+
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-        <div className={`${inspectPkg ? 'xl:col-span-8' : 'xl:col-span-12'} rounded-2xl border border-white/[0.07] bg-[#121420] overflow-hidden`}>
+        <div className={`${activeInspectPkg ? 'xl:col-span-8' : 'xl:col-span-12'} rounded-2xl border border-white/[0.07] bg-[#121420] overflow-hidden`}>
           <div className="overflow-x-auto max-h-[600px] overflow-y-auto">
             <table className="w-full text-left text-xs">
-              <thead className="sticky top-0 bg-[#161929] text-slate-400 border-b border-white/[0.06]">
+              <thead className="sticky top-0 z-10 bg-[#161929] text-slate-400 border-b border-white/[0.06]">
                 <tr>
                   <th className="w-10 px-4 py-3">
                     <input
@@ -921,19 +1107,35 @@ export const AppsView: React.FC<AppsViewProps> = ({
                     />
                   </th>
                   <th className="px-3 py-3">
-                    <button
-                      type="button"
-                      onClick={() => handleSort('packageName')}
-                      className="inline-flex items-center gap-1 font-semibold hover:text-white"
-                    >
-                      Pacote / Caminho APK <ArrowDownUp className="h-3 w-3" />
-                    </button>
+                    <div className="inline-flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleSort('appName')}
+                        className={`inline-flex items-center gap-1 font-semibold hover:text-white ${
+                          sortKey === 'appName' ? 'text-violet-300' : ''
+                        }`}
+                      >
+                        Aplicativo <ArrowDownUp className="h-3 w-3" />
+                      </button>
+                      <span className="text-slate-600">·</span>
+                      <button
+                        type="button"
+                        onClick={() => handleSort('packageName')}
+                        className={`inline-flex items-center gap-1 text-[11px] font-medium hover:text-white ${
+                          sortKey === 'packageName' ? 'text-violet-300' : 'text-slate-500'
+                        }`}
+                      >
+                        Pacote
+                      </button>
+                    </div>
                   </th>
                   <th className="px-3 py-3">
                     <button
                       type="button"
                       onClick={() => handleSort('category')}
-                      className="inline-flex items-center gap-1 font-semibold hover:text-white"
+                      className={`inline-flex items-center gap-1 font-semibold hover:text-white ${
+                        sortKey === 'category' ? 'text-violet-300' : ''
+                      }`}
                     >
                       Classificação <ArrowDownUp className="h-3 w-3" />
                     </button>
@@ -942,7 +1144,9 @@ export const AppsView: React.FC<AppsViewProps> = ({
                     <button
                       type="button"
                       onClick={() => handleSort('enabled')}
-                      className="inline-flex items-center gap-1 font-semibold hover:text-white"
+                      className={`inline-flex items-center gap-1 font-semibold hover:text-white ${
+                        sortKey === 'enabled' ? 'text-violet-300' : ''
+                      }`}
                     >
                       Estado <ArrowDownUp className="h-3 w-3" />
                     </button>
@@ -964,95 +1168,108 @@ export const AppsView: React.FC<AppsViewProps> = ({
                     </td>
                   </tr>
                 ) : (
-                  filteredApps.map((app) => (
-                    <tr key={app.packageName} className="hover:bg-white/[0.02] transition-colors">
-                      <td className="px-4 py-2.5">
-                        <input
-                          type="checkbox"
-                          aria-label={`Selecionar ${app.packageName}`}
-                          checked={selected.has(app.packageName)}
-                          onChange={() => toggleSelect(app.packageName)}
-                          className="rounded border-white/20 bg-[#0B0C14] accent-violet-600"
-                        />
-                      </td>
-                      <td className="px-3 py-2.5 max-w-[340px]">
-                        <div className="flex items-center gap-2">
-                          <Package className="h-3.5 w-3.5 text-slate-500 shrink-0" />
-                          <span className="font-mono font-medium text-slate-100 truncate">
-                            {app.packageName}
+                  filteredApps.map((app) => {
+                    const friendly = app.appName?.trim();
+                    const hasFriendly = Boolean(friendly && friendly !== app.packageName);
+                    const primaryLabel = hasFriendly ? friendly! : app.packageName;
+                    return (
+                      <tr key={app.packageName} className="hover:bg-white/[0.02] transition-colors">
+                        <td className="px-4 py-2">
+                          <input
+                            type="checkbox"
+                            aria-label={`Selecionar ${primaryLabel}`}
+                            checked={selected.has(app.packageName)}
+                            onChange={() => toggleSelect(app.packageName)}
+                            className="rounded border-white/20 bg-[#0B0C14] accent-violet-600"
+                          />
+                        </td>
+                        <td className="px-3 py-2 max-w-[360px]">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <AppIconTile serial={serial} userId={userId} app={app} />
+                            <div className="min-w-0 flex-1">
+                              <div
+                                className={`truncate font-medium ${
+                                  hasFriendly ? 'text-slate-100' : 'font-mono text-slate-200'
+                                }`}
+                              >
+                                {primaryLabel}
+                              </div>
+                              {hasFriendly && (
+                                <div className="text-[11px] font-mono text-slate-400 truncate">
+                                  {app.packageName}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          <span
+                            className={`inline-flex items-center gap-1 font-medium ${
+                              app.category === 'essential'
+                                ? 'text-amber-400'
+                                : app.category === 'system'
+                                  ? 'text-sky-400'
+                                  : 'text-violet-300'
+                            }`}
+                          >
+                            {app.isEssential && <ShieldAlert className="h-3.5 w-3.5" />}
+                            {categoryLabel(app.category)}
                           </span>
-                        </div>
-                        <div className="text-[11px] font-mono text-slate-500 truncate pl-5">
-                          {app.apkPath}
-                        </div>
-                      </td>
-                      <td className="px-3 py-2.5 whitespace-nowrap">
-                        <span
-                          className={`inline-flex items-center gap-1 font-medium ${
-                            app.category === 'essential'
-                              ? 'text-amber-400'
-                              : app.category === 'system'
-                                ? 'text-sky-400'
-                                : 'text-violet-300'
-                          }`}
-                        >
-                          {app.isEssential && <ShieldAlert className="h-3.5 w-3.5" />}
-                          {categoryLabel(app.category)}
-                        </span>
-                      </td>
-                      <td className="px-3 py-2.5 whitespace-nowrap">
-                        <span
-                          className={`font-medium ${
-                            !app.installedForUser
-                              ? 'text-slate-500'
-                              : app.enabled
-                                ? 'text-emerald-400'
-                                : 'text-amber-400'
-                          }`}
-                        >
-                          {!app.installedForUser ? 'Removido' : app.enabled ? 'Ativo' : 'Desativado'}
-                        </span>
-                      </td>
-                      <td className="px-4 py-2.5 text-right whitespace-nowrap space-x-1.5">
-                        {app.installedForUser && app.enabled && (
-                          <button
-                            type="button"
-                            onClick={() => void handleLaunch(app.packageName)}
-                            title="Abrir aplicativo no dispositivo"
-                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-600/15 px-2 py-1 text-[11px] text-emerald-300 hover:bg-emerald-600/25"
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          <span
+                            className={`font-medium ${
+                              !app.installedForUser
+                                ? 'text-slate-500'
+                                : app.enabled
+                                  ? 'text-emerald-400'
+                                  : 'text-amber-400'
+                            }`}
                           >
-                            <Play className="h-3 w-3" />
-                            Abrir
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => handleInspect(app)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#181B2A] px-2 py-1 text-[11px] text-slate-200 hover:bg-[#22263A]"
-                        >
-                          <Info className="h-3 w-3" />
-                          Detalhes
-                        </button>
-                        {!app.installedForUser ? (
+                            {!app.installedForUser ? 'Removido' : app.enabled ? 'Ativo' : 'Desativado'}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2 text-right whitespace-nowrap space-x-1.5">
+                          {app.installedForUser && app.enabled && (
+                            <button
+                              type="button"
+                              onClick={() => void handleLaunch(app.packageName)}
+                              title="Abrir aplicativo no dispositivo"
+                              className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-600/15 px-2 py-1 text-[11px] text-emerald-300 hover:bg-emerald-600/25"
+                            >
+                              <Play className="h-3 w-3" />
+                              Abrir
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() => prepareBatch('app_restore', [app.packageName])}
-                            className="inline-flex items-center gap-1 rounded-lg bg-emerald-600/20 px-2 py-1 text-[11px] text-emerald-300 hover:bg-emerald-600/30"
-                          >
-                            Restaurar
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => prepareBatch('app_export_apk', [app.packageName])}
+                            onClick={() => handleInspect(app)}
                             className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#181B2A] px-2 py-1 text-[11px] text-slate-200 hover:bg-[#22263A]"
                           >
-                            APK
+                            <Info className="h-3 w-3" />
+                            Detalhes
                           </button>
-                        )}
-                      </td>
-                    </tr>
-                  ))
+                          {!app.installedForUser ? (
+                            <button
+                              type="button"
+                              onClick={() => prepareBatch('app_restore', [app.packageName])}
+                              className="inline-flex items-center gap-1 rounded-lg bg-emerald-600/20 px-2 py-1 text-[11px] text-emerald-300 hover:bg-emerald-600/30"
+                            >
+                              Restaurar
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => prepareBatch('app_export_apk', [app.packageName])}
+                              className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#181B2A] px-2 py-1 text-[11px] text-slate-200 hover:bg-[#22263A]"
+                            >
+                              APK
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -1060,29 +1277,43 @@ export const AppsView: React.FC<AppsViewProps> = ({
         </div>
 
         {/* Details Inspector */}
-        {inspectPkg && (
+        {activeInspectPkg && (
           <div className="xl:col-span-4 rounded-2xl border border-white/[0.07] bg-[#121420] p-4 space-y-3">
             <div className="flex items-start justify-between gap-2">
-              <div className="min-w-0">
-                <h3 className="text-sm font-bold text-white font-mono truncate">
-                  {inspectPkg.packageName}
-                </h3>
-                <p className="text-[11px] text-slate-400 mt-0.5">
-                  {categoryLabel(inspectPkg.category)} · Usuário ID {userId}
-                </p>
+              <div className="flex items-center gap-2.5 min-w-0">
+                <AppIconTile
+                  serial={serial}
+                  userId={userId}
+                  app={activeInspectPkg}
+                  sizeClass="h-10 w-10"
+                />
+                <div className="min-w-0">
+                  <h3 className="text-sm font-bold text-white truncate">
+                    {activeInspectPkg.appName?.trim() || activeInspectPkg.packageName}
+                  </h3>
+                  {activeInspectPkg.appName?.trim() &&
+                    activeInspectPkg.appName.trim() !== activeInspectPkg.packageName && (
+                      <p className="text-[11px] text-slate-400 font-mono truncate">
+                        {activeInspectPkg.packageName}
+                      </p>
+                    )}
+                  <p className="text-[11px] text-slate-500 mt-0.5">
+                    {categoryLabel(activeInspectPkg.category)} · Usuário ID {userId}
+                  </p>
+                </div>
               </div>
               <button
                 type="button"
                 onClick={() => setInspectPkg(null)}
-                className="text-xs text-slate-400 hover:text-white"
+                className="text-xs text-slate-400 hover:text-white shrink-0"
               >
                 Fechar
               </button>
             </div>
 
-            {inspectPkg.isEssential && (
+            {activeInspectPkg.isEssential && (
               <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
-                <strong>Componente protegido:</strong> {inspectPkg.essentialReason}
+                <strong>Componente protegido:</strong> {activeInspectPkg.essentialReason}
               </div>
             )}
 
@@ -1126,21 +1357,27 @@ export const AppsView: React.FC<AppsViewProps> = ({
                 <span className="text-slate-400">Instalador:</span>
                 <span className="font-mono text-slate-200">{inspectDetails?.installer || 'Sistema / Sideload'}</span>
               </div>
+              <div className="flex flex-col gap-1 pt-1">
+                <span className="text-slate-400">Caminho completo do APK:</span>
+                <span className="font-mono text-[11px] text-slate-200 break-all rounded-lg bg-[#0B0C14] border border-white/[0.06] px-2.5 py-1.5">
+                  {activeInspectPkg.apkPath || 'N/D'}
+                </span>
+              </div>
             </div>
 
             <div className="flex flex-wrap gap-2 pt-1">
               <button
                 type="button"
-                onClick={() => void handleOpenAppSettings(inspectPkg.packageName)}
+                onClick={() => void handleOpenAppSettings(activeInspectPkg.packageName)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#181B2A] px-2.5 py-1.5 text-[11px] text-sky-300 hover:bg-[#22263A]"
               >
                 <Settings className="h-3 w-3" />
                 Config. no Sistema
               </button>
-              {inspectPkg.installedForUser && (
+              {activeInspectPkg.installedForUser && (
                 <button
                   type="button"
-                  onClick={() => void handleForceStopApp(inspectPkg.packageName)}
+                  onClick={() => void handleForceStopApp(activeInspectPkg.packageName)}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-600/15 px-2.5 py-1.5 text-[11px] text-amber-300 hover:bg-amber-600/25"
                 >
                   <OctagonX className="h-3 w-3" />

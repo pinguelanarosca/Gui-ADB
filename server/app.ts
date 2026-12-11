@@ -4,6 +4,7 @@ import multer from 'multer';
 import os from 'os';
 import path from 'path';
 import { AdbRunner } from './adb/runner';
+import { AppMetadataCacheService } from './adb/appMetadataCache';
 import { analyzeSplitApkSelection, formatApkInstallError } from './adb/apkSplit';
 import { parseLogcatLine } from './adb/parsers';
 import {
@@ -32,6 +33,7 @@ export interface CreateApiAppOptions {
   bindHost: string;
   localOnly: boolean;
   uploadDir?: string;
+  appMetadataCache?: AppMetadataCacheService;
 }
 
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
@@ -106,6 +108,7 @@ export function createApiApp(opts: CreateApiAppOptions): Express {
     localOnly,
   } = opts;
 
+  const metadataCache = opts.appMetadataCache || new AppMetadataCacheService(adb, store.getDataDirectory());
   const uploadDir = opts.uploadDir || path.join(os.tmpdir(), 'adb-control-center-uploads');
   fs.mkdirSync(uploadDir, { recursive: true });
   const upload = multer({
@@ -305,11 +308,56 @@ export function createApiApp(opts: CreateApiAppOptions): Express {
       return;
     }
     try {
-      const apps = await adb.listApps(serial, userId);
+      const rawApps = await adb.listApps(serial, userId);
+      const apps = metadataCache.hydrateApps(serial, userId, rawApps);
       res.json({ apps });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Erro ao listar aplicativos.' });
     }
+  });
+
+  app.post('/api/devices/:serial/apps/metadata/batch', async (req, res) => {
+    const { serial } = req.params;
+    const body = (req.body || {}) as { packages?: unknown; userId?: unknown };
+    const userId = isValidUserId(body.userId ?? 0);
+    const rawPackages = Array.isArray(body.packages) ? body.packages : [];
+    const validPackages = Array.from(
+      new Set(
+        rawPackages
+          .filter((p): p is string => typeof p === 'string' && isValidPackageName(p.trim()))
+          .map((p) => p.trim()),
+      ),
+    );
+
+    if (!isValidDeviceSerial(serial) || userId === null || validPackages.length === 0 || validPackages.length > 40) {
+      res.status(400).json({ error: 'Serial, usuário ou lote de pacotes inválido (máximo 40 pacotes).' });
+      return;
+    }
+
+    try {
+      const items = await metadataCache.resolveMetadataBatch(serial, userId, validPackages);
+      res.json({ items });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Erro ao extrair metadados dos aplicativos.' });
+    }
+  });
+
+  app.get('/api/devices/:serial/apps/:packageName/icon', (req, res) => {
+    const { serial, packageName } = req.params;
+    const userId = isValidUserId(req.query.userId ?? 0);
+    if (!isValidDeviceSerial(serial) || !isValidPackageName(packageName) || userId === null) {
+      res.status(400).json({ error: 'Parâmetros inválidos.' });
+      return;
+    }
+    const cached = metadataCache.getCachedIcon(serial, userId, packageName);
+    if (!cached) {
+      res.status(404).json({ error: 'Ícone não disponível em cache.' });
+      return;
+    }
+    res.setHeader('Content-Type', cached.mimeType);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.send(fs.readFileSync(cached.filePath));
   });
 
   app.get('/api/devices/:serial/apps/:packageName/details', async (req, res) => {
